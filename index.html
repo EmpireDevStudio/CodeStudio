@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0b0b0e" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="description" content="Aurelia Code — Ultra-thin dark & gold minimalist code editor with trusted ES module plugin support and live preview." />
+  <title>Aurelia Code</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icons/favicon.svg" />
+  <link rel="icon" href="./icons/favicon.ico" sizes="48x48" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="ide-shell">
+    <!-- Ultra-Thin Top Menu Bar -->
+    <header class="menubar" id="menubar">
+      <div class="menubar-left">
+        <span class="brand-mark" title="Aurelia Code">
+          <svg class="icon gold" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+            <polyline points="8 6 2 12 8 18" />
+            <polyline points="16 6 22 12 16 18" />
+            <line x1="14" y1="4" x2="10" y2="20" />
+          </svg>
+        </span>
+        <nav class="menu-nav" id="menu-nav" role="menubar" aria-label="Editor menus">
+          <div class="menu-root" data-menu="file"><button class="menu-trigger">File</button></div>
+          <div class="menu-root" data-menu="edit"><button class="menu-trigger">Edit</button></div>
+          <div class="menu-root" data-menu="view"><button class="menu-trigger">View</button></div>
+          <div class="menu-root" data-menu="go"><button class="menu-trigger">Go</button></div>
+          <div class="menu-root" data-menu="settings"><button class="menu-trigger">Settings</button></div>
+          <div class="menu-root" data-menu="plugins"><button class="menu-trigger menu-plugins-label">Plugins</button></div>
+          <div class="menu-root" data-menu="help"><button class="menu-trigger">Help</button></div>
+          <div class="menu-plugin-slot" id="menu-plugin-slot"></div>
+        </nav>
+      </div>
+
+      <div class="menubar-right">
+        <button class="workspace-pill hidden" id="btn-reconnect-folder" title="Reconnect last local folder">Reconnect Folder</button>
+        <span class="workspace-pill" id="workspace-pill" title="Active Workspace">workspace</span>
+        <button class="tiny-cmd-btn hidden" id="btn-install" title="Install Aurelia Code as a desktop app">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M12 3v12" />
+            <path d="M7 10l5 5 5-5" />
+            <path d="M4 19h16" />
+          </svg>
+          <span>Install</span>
+        </button>
+        <button class="tiny-cmd-btn" id="btn-palette" title="Command Palette (Ctrl+Shift+P)">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+            <circle cx="11" cy="11" r="7" />
+            <line x1="16.5" y1="16.5" x2="21" y2="21" />
+          </svg>
+          <span>Ctrl+Shift+P</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Dropdown Menu Popover -->
+    <div class="menu-dropdown hidden" id="menu-dropdown" role="menu"></div>
+
+    <!-- Main Workbench -->
+    <main class="workbench" id="workbench">
+      <!-- Left Pane: Ultra-Thin Folder Structure -->
+      <aside class="pane-left" id="pane-left" aria-label="Folder Structure">
+        <div class="sidebar-plugin-tabs hidden" id="sidebar-plugin-tabs"></div>
+
+        <div class="explorer-view" id="explorer-view">
+          <div class="explorer-header">
+            <span class="explorer-title" id="explorer-title">FOLDER</span>
+            <div class="explorer-actions">
+              <button class="micro-btn" id="btn-new-file" title="New File (Ctrl+N)">+</button>
+              <button class="micro-btn" id="btn-new-folder" title="New Folder">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z" />
+                  <line x1="12" y1="10" x2="12" y2="16" />
+                  <line x1="9" y1="13" x2="15" y2="13" />
+                </svg>
+              </button>
+              <button class="micro-btn" id="btn-open-folder" title="Open Local Folder (Ctrl+O)">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z" />
+                </svg>
+              </button>
+              <button class="micro-btn" id="btn-export-ws" title="Export Workspace (.zip)">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+              </button>
+              <button class="micro-btn" id="btn-refresh-folder" title="Refresh Folder">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <polyline points="23 4 23 10 17 10" />
+                  <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+                </svg>
+              </button>
+              <button class="micro-btn" id="btn-collapse-all" title="Collapse All">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <polyline points="7 13 12 8 17 13" />
+                  <polyline points="7 19 12 14 17 19" />
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="tree-container" id="file-tree" role="tree" aria-label="Workspace files"></div>
+          <input type="file" id="folder-fallback-input" webkitdirectory multiple hidden />
+        </div>
+
+        <div class="sidebar-plugin-host hidden" id="sidebar-plugin-host"></div>
+      </aside>
+
+      <div class="resizer resizer-v" id="resizer-left" title="Resize folder pane"></div>
+
+      <!-- Main Area: Code Viewer, Embedded Live Preview & Editor -->
+      <section class="pane-editor" id="pane-editor">
+        <div class="editor-top">
+          <div class="tabs-bar" id="tabs-bar" role="tablist" aria-label="Open files"></div>
+          <div class="editor-toolbar-slot" id="editor-toolbar-slot">
+            <button class="micro-btn preview-toggle-btn hidden" id="btn-toggle-preview" title="Toggle Live Preview (Ctrl+Shift+V)">Preview</button>
+          </div>
+        </div>
+
+        <div class="breadcrumbs" id="breadcrumbs">
+          <span class="crumb-muted">No file open</span>
+        </div>
+
+        <div class="editor-stage" id="editor-stage">
+          <!-- Floating Find & Replace Bar (Ctrl+F) -->
+          <div class="find-bar hidden" id="find-bar">
+            <div class="find-row">
+              <input type="text" class="thin-input" id="find-input" placeholder="Find…" />
+              <button class="micro-btn" id="find-case" title="Match Case">Aa</button>
+              <span class="find-count" id="find-count">0/0</span>
+              <button class="micro-btn" id="find-prev" title="Previous Match">↑</button>
+              <button class="micro-btn" id="find-next" title="Next Match">↓</button>
+              <button class="micro-btn" id="find-close" title="Close (Esc)">×</button>
+            </div>
+            <div class="find-row">
+              <input type="text" class="thin-input" id="replace-input" placeholder="Replace…" />
+              <button class="btn-ghost-xs" id="btn-replace-one">One</button>
+              <button class="btn-ghost-xs" id="btn-replace-all">All</button>
+            </div>
+          </div>
+
+          <!-- Minimal Empty Welcome -->
+          <div class="editor-empty" id="editor-empty">
+            <div class="empty-monogram">
+              <svg viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="1.4">
+                <polyline points="22 20 10 32 22 44" />
+                <polyline points="42 20 54 32 42 44" />
+                <line x1="36" y1="16" x2="28" y2="48" />
+              </svg>
+            </div>
+            <h1>Aurelia Code</h1>
+            <p>Ultra-thin dark &amp; gold editor engineered for unrestricted plugin power.</p>
+            <div class="empty-actions">
+              <button class="btn-ghost" id="empty-new-file">New File</button>
+              <button class="btn-gold" id="empty-open-folder">Open Folder</button>
+            </div>
+            <div class="empty-shortcuts">
+              <span><kbd>Ctrl+O</kbd> Open Folder</span>
+              <span><kbd>Ctrl+S</kbd> Save</span>
+              <span><kbd>Ctrl+P</kbd> Quick File</span>
+              <span><kbd>Ctrl+Shift+P</kbd> Commands</span>
+            </div>
+          </div>
+
+          <!-- Active Code Surface -->
+          <div class="editor-container hidden" id="editor-container">
+            <div class="line-numbers" id="line-numbers" aria-hidden="true">1</div>
+            <textarea
+              id="code-editor"
+              class="code-editor"
+              spellcheck="false"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              wrap="off"
+            ></textarea>
+          </div>
+
+          <!-- Embedded Live File Preview (HTML+CSS+JS, Markdown, SVG) -->
+          <div class="preview-container hidden" id="preview-container">
+            <div class="preview-bar">
+              <div class="preview-bar-left">
+                <span class="preview-badge">PREVIEW</span>
+                <span class="preview-path" id="preview-path"></span>
+              </div>
+              <div class="preview-bar-actions">
+                <button class="btn-ghost-xs" id="btn-preview-refresh" title="Refresh Preview">↻ Refresh</button>
+                <button class="btn-ghost-xs" id="btn-preview-popout" title="Open Preview in New Tab">↗ Pop Out</button>
+                <button class="btn-gold-sm" id="btn-preview-code" title="Return to Code Editor">Code</button>
+              </div>
+            </div>
+            <iframe
+              id="preview-frame"
+              class="preview-frame hidden"
+              sandbox="allow-scripts allow-modals allow-forms allow-popups"
+              title="Live File Preview"
+            ></iframe>
+            <div id="preview-markdown" class="preview-markdown hidden"></div>
+          </div>
+
+          <!-- Plugin Editor Overlay Slot -->
+          <div class="editor-plugin-overlay hidden" id="editor-plugin-overlay"></div>
+        </div>
+
+        <!-- Collapsible Bottom Panel -->
+        <div class="resizer resizer-h hidden" id="resizer-bottom"></div>
+        <section class="bottom-panel hidden" id="bottom-panel">
+          <div class="bottom-header">
+            <div class="bottom-tabs" id="bottom-tabs"></div>
+            <button class="micro-btn" id="btn-close-bottom" title="Close Panel">×</button>
+          </div>
+          <div class="bottom-body" id="bottom-panel-body"></div>
+        </section>
+      </section>
+
+      <!-- Right Plugin Panel Slot -->
+      <div class="resizer resizer-v hidden" id="resizer-right"></div>
+      <aside class="pane-right-plugin hidden" id="pane-right-plugin">
+        <div class="bottom-header">
+          <div class="bottom-tabs" id="right-plugin-tabs"></div>
+          <button class="micro-btn" id="btn-close-right-plugin" title="Close Panel">×</button>
+        </div>
+        <div class="right-plugin-body" id="right-plugin-body"></div>
+      </aside>
+    </main>
+
+    <!-- Ultra-Thin Status Bar -->
+    <footer class="statusbar" id="statusbar">
+      <div class="status-group">
+        <span class="status-item gold" id="status-fs">VFS</span>
+        <span class="status-item clickable" id="status-plugins" title="Manage Plugins">Plugins: 0</span>
+        <div class="status-slot" id="status-left-slot"></div>
+      </div>
+      <div class="status-group">
+        <div class="status-slot" id="status-right-slot"></div>
+        <span class="status-item clickable" id="status-cursor" title="Go to Line (Ctrl+G)">Ln 1, Col 1</span>
+        <span class="status-item" id="status-indent">Spaces: 2</span>
+        <span class="status-item" id="status-lang">Plain Text</span>
+        <span class="status-item">UTF-8</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Tree Context Menu -->
+  <div class="context-menu hidden" id="tree-context-menu"></div>
+
+  <!-- Command Palette / Quick Open -->
+  <div class="overlay hidden" id="command-palette" role="dialog" aria-modal="true" aria-label="Command palette">
+    <div class="palette-box">
+      <input type="text" id="palette-input" class="palette-input" placeholder="Type filename to open or > for commands…" aria-label="Search files or commands" />
+      <div class="palette-results" id="palette-results" role="listbox" aria-label="Results"></div>
+    </div>
+  </div>
+
+  <!-- Generic Sleek Modal -->
+  <div class="overlay hidden" id="modal-backdrop">
+    <div class="modal-box" id="modal-box" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-header">
+        <span id="modal-title">Modal</span>
+        <button class="micro-btn" id="modal-close">×</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-footer" id="modal-footer"></div>
+    </div>
+  </div>
+
+  <input type="file" id="plugin-file-input" accept=".js,.mjs" hidden />
+  <div class="toast-container" id="toast-container" role="status" aria-live="polite"></div>
+
+  <script type="module" src="./script.js"></script>
+</body>
+</html>
