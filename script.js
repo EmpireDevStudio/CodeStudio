@@ -179,6 +179,11 @@ const CRC32_TABLE = (() => {
   return tbl;
 })();
 
+const createWorkspaceIdentity = () => {
+  const randomId = globalThis.crypto?.randomUUID?.();
+  return `ws_${randomId || `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`}`;
+};
+
 const crc32 = (bytes) => {
   let c = 0xffffffff;
   const n = bytes.length;
@@ -594,6 +599,10 @@ class FileSystemManager {
     this.pendingHandle = null;
     this.nativeEntries = new Map();
     this.vfs = this.#loadVfs();
+    if (!this.vfs.identity) {
+      this.vfs.identity = createWorkspaceIdentity();
+      this.#saveVfs();
+    }
     this.workspaceName = this.vfs.name || 'workspace';
     this.persistDebounced = debounce(() => this.#saveVfs(), 250);
   }
@@ -617,6 +626,7 @@ class FileSystemManager {
     this.nativeEntries.clear();
     NativeHandleStore.clear();
     this.vfs = structuredClone(DEFAULT_WORKSPACE);
+    this.vfs.identity = createWorkspaceIdentity();
     this.workspaceName = this.vfs.name;
     this.#saveVfs();
     this.events.emit('fs:ready', { mode: 'virtual', workspaceName: this.workspaceName });
@@ -624,6 +634,10 @@ class FileSystemManager {
 
   getNativeRootHandle() {
     return this.rootHandle;
+  }
+
+  getWorkspaceIdentity() {
+    return this.mode === 'virtual' ? this.vfs.identity : null;
   }
 
   async tryRestoreNativeDirectory() {
@@ -3025,6 +3039,7 @@ class AureliaEditor {
         getActiveFile: () => this.ui.activeFile,
         getOpenFiles: () => [...this.ui.tabs.keys()],
         getWorkspaceName: () => this.fs.workspaceName,
+        getWorkspaceIdentity: () => this.fs.getWorkspaceIdentity(),
         getSettings: () => ({ ...this.storage.settings }),
         getSelection: () => {
           const ta = this.ui.el.codeEditor;
