@@ -1,5 +1,5 @@
 /**
- * Aurelia Code — Unified Copilot Agent & Live Debugger (v9.1.0)
+ * Aurelia Code — Unified Copilot Agent & Live Debugger (v11.1.0)
  * ---------------------------------------------------------------------------
  * GitHub-Copilot-class architecture on a deterministic-first engineering core:
  *   1. Live Repo Map & Dependency Graph (Imports, Exports, Symbols, DOM IDs, CSS Tokens)
@@ -15,8 +15,12 @@
  *  10. Multi-Session Chat (Agent, Plan, Edit, Ask) + Prompt Queue + Ghost/NES + Ctrl+K
  *  11. Stacked Keep/Undo Dock + Auto Keep + Full-Telemetry Debugger (tier/tool/token-savings)
  *
- * V9.1 upgrades: #2 validation adapters, #3 project profile, #4 resumable work,
- * #5 stable workspace identity, #6 provider health and failure classification.
+ * V9.1 upgrades retained: #2 validation adapters, #3 project profile,
+ * #4 resumable work, #5 stable workspace identity, #6 provider health.
+ * V10 reliability refinements: classifier-driven retries/cooldowns, verified
+ * validation results, stale-checkpoint revalidation, and honest per-check status.
+ * V11 project-scale refinements: validate whole-project plans, index staged
+ * edits, and prioritize task dependencies, matching tests, and project config.
  * API Version: 1 | Full Permissions Granted Automatically
  */
 
@@ -311,6 +315,44 @@ export const ensureCopilotBlueprintTaskCoverage = (blueprint, sourceTasks = []) 
   return { tasks, added: missing.length };
 };
 
+export const getCopilotProjectPlanIssues = (blueprint, tasks = []) => {
+  const list = splitMultiFileTasks(Array.isArray(tasks) ? tasks : []);
+  const specs = extractBlueprintFileSpecs(blueprint);
+  const issues = [];
+  if (!specs.length) issues.push('The blueprint has no parseable project file inventory.');
+
+  const unscoped = list.filter((task) => !Array.isArray(task?.files) || task.files.length !== 1);
+  if (unscoped.length) {
+    issues.push(`Tasks must each own exactly one file: ${unscoped.map((task) => String(task?.id || '(missing id)')).join(', ')}.`);
+  }
+
+  const assignedFiles = new Map();
+  for (const task of list) {
+    for (const rawPath of Array.isArray(task?.files) ? task.files : []) {
+      try {
+        const path = normalizeCopilotPath(rawPath);
+        const owners = assignedFiles.get(path) || [];
+        owners.push(String(task?.id || '(missing id)'));
+        assignedFiles.set(path, owners);
+      } catch (error) {
+        issues.push(`Invalid task file path "${rawPath}": ${error.message}`);
+      }
+    }
+  }
+  const duplicateOwners = [...assignedFiles.entries()].filter(([, owners]) => owners.length > 1);
+  if (duplicateOwners.length) {
+    issues.push(`Files have multiple task owners: ${duplicateOwners.map(([path]) => path).join(', ')}.`);
+  }
+
+  const unassigned = getUnassignedBlueprintFiles(specs, list);
+  if (unassigned.length) {
+    issues.push(`Blueprint files are unassigned: ${unassigned.map((spec) => spec.path).join(', ')}.`);
+  }
+  const graphIssues = inspectTaskGraph(list);
+  if (graphIssues.length) issues.push(`Task graph is invalid: ${graphIssues.slice(0, 5).map((issue) => issue.reason).join(' ')}`);
+  return issues;
+};
+
 export const encodeCopilotProjectGraph = (nodes = [], edges = [], maxNodes = 400, maxEdges = 1600) => {
   const limitNodes = clampCopilotInteger(maxNodes, 1, 2000, 400);
   const limitEdges = clampCopilotInteger(maxEdges, 1, 10000, 1600);
@@ -557,7 +599,7 @@ export const normalizeCopilotValidationResult = (result, metadata = {}) => {
 export default {
   id: 'aurelia-copilot',
   name: 'Aurelia Copilot & Debugger',
-  version: '9.1.0',
+  version: '11.1.0',
   description:
     'Multi-provider coding agent with routed model roles, staged native edits, dependency-aware planning, workspace verification, review and undo.',
   apiVersion: '1',
@@ -866,7 +908,10 @@ export default {
       summary: null
     });
 
+    const savedConfig = { ...ctx.storage.get('config', {}) };
+    delete savedConfig.workspaceCheckRunnerToken;
     const initialSession = makeSession('Chat 1');
+    let workspaceCheckRunnerToken = '';
     const state = {
       models: ctx.storage.get('models', []),
       extraKeys: ctx.storage.get('extraKeys', {}),
@@ -910,8 +955,9 @@ export default {
         liveMaxFixAttempts: 3,
         ghostDebounceMs: 850,
         timeoutMs: 65000,
+        workspaceCheckRunnerUrl: 'http://127.0.0.1:49173',
         customInstructions: '',
-        ...ctx.storage.get('config', {})
+        ...savedConfig
       },
       dbg: {
         view: 'matrix',
@@ -1755,38 +1801,74 @@ export default {
       dirty: true,
       indexedCount: 0,
       totalCount: 0,
-      async rebuild() {
+      removeDocument(path) {
+        const previous = this.docs.get(path);
+        if (!previous) return;
+        for (const term of previous.tf.keys()) {
+          const next = (this.df.get(term) || 0) - 1;
+          if (next > 0) this.df.set(term, next);
+          else this.df.delete(term);
+        }
+        this.docs.delete(path);
+      },
+      async rebuild(stagedMap = null) {
         this.docs.clear();
         this.df.clear();
         const allPaths = ctx.fs.listPaths().filter((p) => !isSensitivePath(p));
         const focusPaths = [...state.workingSet, ...ctx.state.getOpenFiles(), ctx.state.getActiveFile()].filter(Boolean);
-        const paths = [...new Set([...focusPaths, ...allPaths])].filter((p) => !isSensitivePath(p)).slice(0, 250);
-        this.totalCount = allPaths.length;
+        const stagedPaths = stagedMap instanceof Map ? [...stagedMap.keys()].filter((p) => !isSensitivePath(p)) : [];
+        const paths = [...new Set([...focusPaths, ...stagedPaths, ...allPaths])]
+          .filter((p) => !isSensitivePath(p))
+          .slice(0, 250);
+        this.totalCount = new Set([...allPaths, ...stagedPaths]).size;
         for (const p of paths) {
-          await this.indexFile(p);
-        }
-        for (const doc of this.docs.values()) {
-          for (const term of doc.tf.keys()) this.df.set(term, (this.df.get(term) || 0) + 1);
+          await this.indexFile(p, stagedMap?.has(p) ? stagedMap.get(p) : undefined);
         }
         this.indexedCount = this.docs.size;
         this.dirty = false;
       },
-      async indexFile(path) {
-        if (isSensitivePath(path)) return;
+      async indexFile(path, contentOverride = undefined) {
+        if (isSensitivePath(path)) {
+          this.removeDocument(path);
+          return;
+        }
         try {
-          const content = await ctx.fs.readFile(path);
+          const content = contentOverride === undefined ? await ctx.fs.readFile(path) : String(contentOverride);
+          const signature = hashCopilotFileContent(content);
+          if (this.docs.get(path)?.signature === signature) return;
+          this.removeDocument(path);
           if (content.length > 250000) return;
           const out = outlineOf(path, content);
           const toks = [...tokenizeCode(path), ...tokenizeCode(content)];
           const tf = new Map();
           for (const t of toks) tf.set(t, (tf.get(t) || 0) + 1);
-          this.docs.set(path, { tf, len: toks.length || 1, symbols: out.symbols, preview: out.summary });
+          this.docs.set(path, { tf, len: toks.length || 1, symbols: out.symbols, preview: out.summary, signature });
+          for (const term of tf.keys()) this.df.set(term, (this.df.get(term) || 0) + 1);
         } catch {
-          /* skip */
+          this.removeDocument(path);
         }
       },
-      async query(q, topK = 6) {
-        if (this.dirty || !this.docs.size) await this.rebuild();
+      async query(q, topK = 6, stagedMap = null, focusPaths = []) {
+        if (this.dirty || !this.docs.size) {
+          await this.rebuild(stagedMap);
+        } else if (stagedMap instanceof Map && stagedMap.size) {
+          const focusedPaths = new Set(Array.isArray(focusPaths) ? focusPaths : []);
+          const focusedEntries = [...stagedMap.entries()].filter(([path]) => focusedPaths.has(path)).slice(0, 250);
+          const recentEntries = [...stagedMap.entries()].slice(-250);
+          const remainingLimit = Math.max(0, 250 - focusedEntries.length);
+          const remainingEntries = remainingLimit
+            ? recentEntries.filter(([path]) => !focusedPaths.has(path)).slice(-remainingLimit)
+            : [];
+          const stagedEntries = [
+            ...focusedEntries,
+            ...remainingEntries
+          ];
+          for (const [path, content] of stagedEntries) {
+            await this.indexFile(path, content);
+          }
+          this.totalCount = new Set([...ctx.fs.listPaths(), ...stagedMap.keys()].filter((path) => !isSensitivePath(path))).size;
+          this.indexedCount = this.docs.size;
+        }
         const qToks = tokenizeCode(q);
         if (!qToks.length) return [];
         const N = this.docs.size || 1;
@@ -2052,7 +2134,7 @@ export default {
         type: 'function',
         function: {
           name: 'run_workspace_check',
-          description: 'Request a user-confirmed test, lint, typecheck, or build script by its discovered package-script name. No arbitrary command text is accepted; requires an installed host runner.',
+          description: 'Request a user-confirmed test, lint, typecheck, or build script discovered in the paired root package.json. No arbitrary command text is accepted; requires the local runner connection.',
           parameters: {
             type: 'object',
             properties: { check: { type: 'string', enum: ['test', 'lint', 'typecheck', 'build'] } },
@@ -2688,15 +2770,18 @@ export default {
             } catch (err) {
               if (err.name === 'AbortError') throw err;
               lastErr = err;
-              if (err.retryable) {
+              const failure = classifyCopilotProviderFailure(err);
+              if (failure.retryable) {
                 sawRetryable = true;
-                setCooling(c.model, k, classifyCopilotProviderFailure(err).category);
+                trackReliability(c.model, false);
+                if (failure.cooldown) setCooling(c.model, k, failure.category);
                 updateHeaderMeta();
                 await microBackoff(i);
                 continue;
               }
-              if (err.status === 401 || err.status === 403) {
-                setCooling(c.model, k, 'authentication');
+              if (failure.category === 'authentication') {
+                trackReliability(c.model, false);
+                if (failure.cooldown) setCooling(c.model, k, failure.category);
                 updateHeaderMeta();
                 continue;
               }
@@ -2710,24 +2795,23 @@ export default {
 
       let attempt = await attemptPool(candidates);
       if (attempt.ok) return attempt.data;
-      /* Rate-limit resilience: when every key on the preferred tier saturated,
-         wait with jitter for short cooldowns to clear, then re-rank once. */
-      if (attempt.sawRetryable && attempt.lastErr?.retryable) {
+      /* Retry transient provider failures once after cooldowns and re-ranking. */
+      if (attempt.sawRetryable && classifyCopilotProviderFailure(attempt.lastErr || {}).retryable) {
         await new Promise((r) => setTimeout(r, 900 + Math.floor(Math.random() * 700)));
         pruneExpiredCooldowns();
         const retryPool = rankModels({ ...rankOpts, excludeIds: [] });
         if (retryPool.length) {
           pushDbgLog({
-            kind: 'ratelimit',
+            kind: 'network',
             level: 'warn',
             service: 'pool',
             keyId: 'system',
             keyLabel: 'Key Pool',
             model: `${retryPool.length} models`,
-            role: `Backoff [${tier}]`,
+            role: `Transient retry [${tier}]`,
             status: 'RETRY',
             durationMs: 0,
-            summary: 'Preferred tier saturated — re-ranked pool after jittered micro-backoff',
+            summary: 'Transient provider failure — re-ranked pool after jittered micro-backoff',
             requestPreview: '',
             responsePreview: ''
           });
@@ -2747,7 +2831,7 @@ export default {
       }
       const approved = await ctx.ui.confirm({
         title: 'Probe Provider Connectivity',
-        message: `Send one small test request to up to ${services.length} configured provider service(s). This may incur a small API charge. Continue only if you trust these providers and keys.`,
+        message: `Send up to two small requests per configured provider (text response and a non-executed list_files tool-call probe), for up to ${services.length} service(s). This may incur API charges. Continue only if you trust these providers and keys.`,
         confirmLabel: 'Probe providers'
       });
       if (!approved) return;
@@ -2769,13 +2853,25 @@ export default {
             'Provider Health Probe',
             { timeoutMs: 12000 }
           );
-          if (/^\s*AURELIA_OK\s*$/i.test(result.text)) {
-            trackReliability(candidate.model, true);
-            results.push(`${serviceId}: healthy (${candidate.model.modelId})`);
-          } else {
+          if (!/^\s*AURELIA_OK\s*$/i.test(result.text)) {
             trackReliability(candidate.model, false);
             results.push(`${serviceId}: reachable, but returned an unexpected response`);
+            continue;
           }
+          const toolResult = await callModel(
+            candidate.model,
+            apiKey,
+            'You are testing whether this endpoint can return native function calls. Call the list_files function with no arguments. Do not answer in prose.',
+            'Call list_files now. Do not execute the function; only return the function call.',
+            80,
+            'Provider Tool Probe',
+            { timeoutMs: 12000, useTools: true }
+          );
+          const toolCalling = (toolResult.toolCalls || []).some((toolCall) => toolCall.name === 'list_files');
+          trackReliability(candidate.model, toolCalling);
+          results.push(toolCalling
+            ? `${serviceId}: text + tool calling verified (${candidate.model.modelId})`
+            : `${serviceId}: text reachable; native tool calling not verified (${candidate.model.modelId})`);
         } catch (error) {
           const failure = classifyCopilotProviderFailure(error);
           trackReliability(candidate.model, false);
@@ -2783,7 +2879,7 @@ export default {
           results.push(`${serviceId}: ${failure.category} — ${redactSecrets(String(error?.message || error)).slice(0, 120)}`);
         }
       }
-      ctx.ui.toast(results.join('\n'), results.every((result) => result.includes(': healthy')) ? 'gold' : 'error');
+      ctx.ui.toast(results.join('\n'), results.every((result) => result.includes('text + tool calling verified')) ? 'gold' : 'error');
     };
 
     /* ======================================================================
@@ -3502,12 +3598,47 @@ export default {
         const depTask = allTasks.find((t) => t.id === depId);
         for (const f of depTask?.files || []) depFiles.add(f);
       }
-      for (const coreFile of ['index.html', 'styles/main.css', 'style.css', 'src/main.js', 'main.js', 'src/state.js', 'src/store.js', 'src/types.js']) {
-        if (sharedWritten.has(coreFile) || (await ctx.fs.exists(coreFile))) depFiles.add(coreFile);
+      const allPaths = [...new Set([...ctx.fs.listPaths(), ...sharedWritten.keys()])].filter((path) => !isSensitivePath(path));
+      const targetPaths = Array.isArray(task.files) ? task.files : [];
+      const targetStems = targetPaths.map((path) => {
+        const base = path.split('/').pop() || '';
+        return base.replace(/\.(?:test|spec)?\.[^.]+$/i, '').toLowerCase();
+      }).filter(Boolean);
+      const targetImports = new Set();
+      for (const path of targetPaths) {
+        try {
+          const exists = sharedWritten.has(path) || await ctx.fs.exists(path);
+          if (!exists) continue;
+          const content = sharedWritten.has(path) ? sharedWritten.get(path) : await ctx.fs.readFile(path);
+          for (const imported of parseFileConnections(path, content).imports) {
+            if (imported.resolved && !isSensitivePath(imported.resolved)) targetImports.add(imported.resolved);
+          }
+        } catch {
+          /* A missing or unreadable target should not prevent the task from starting. */
+        }
       }
+      const matchingTests = allPaths.filter((path) =>
+        /(?:^|\/)(?:__tests__|tests?)(?:\/|$)|(?:\.|_)(?:test|spec)\./i.test(path) &&
+        targetStems.some((stem) => (path.split('/').pop() || '').toLowerCase().includes(stem))
+      );
+      const projectConfig = allPaths.filter((path) =>
+        /(?:^|\/)(?:package\.json|tsconfig(?:\.[^/]+)?\.json|jsconfig(?:\.[^/]+)?\.json|vite\.config\.[^/]+|vitest\.config\.[^/]+|jest\.config\.[^/]+|pyproject\.toml|pytest\.ini|cargo\.toml|go\.mod)$/i.test(path)
+      );
+      const coreFiles = ['index.html', 'styles/main.css', 'style.css', 'src/main.js', 'main.js', 'src/state.js', 'src/store.js', 'src/types.js']
+        .filter((path) => allPaths.includes(path));
+      const prioritizedFiles = [
+        ...[...depFiles].slice(0, 4),
+        ...[...targetImports].slice(0, 2),
+        ...matchingTests.slice(0, 1),
+        ...projectConfig.slice(0, 1),
+        ...[...depFiles].slice(4),
+        ...projectConfig.slice(1, 3),
+        ...matchingTests.slice(1, 3),
+        ...coreFiles
+      ];
       const chunks = [];
       const includedFull = new Set();
-      for (const p of [...depFiles].slice(0, 8)) {
+      for (const p of [...new Set(prioritizedFiles)].slice(0, 8)) {
         if (task.files?.includes(p) || isSensitivePath(p)) continue;
         try {
           const content = sharedWritten.has(p) ? sharedWritten.get(p) : await ctx.fs.readFile(p);
@@ -3518,12 +3649,20 @@ export default {
         }
       }
 
-      // Compact Interface Digest for ALL other workspace/written scripts so large webapps never guess exports
-      const allKnown = [...new Set([...ctx.fs.listPaths(), ...sharedWritten.keys()])].filter(
+      const allKnown = allPaths.filter(
         (p) => !includedFull.has(p) && !task.files?.includes(p) && !isSensitivePath(p)
       );
+      const relevanceScore = (path) => {
+        const base = (path.split('/').pop() || '').toLowerCase();
+        const targetMatch = targetStems.some((stem) => base.includes(stem));
+        const configMatch = projectConfig.includes(path);
+        const testMatch = matchingTests.includes(path);
+        const importMatch = targetImports.has(path);
+        return (importMatch ? 100 : 0) + (testMatch ? 80 : 0) + (configMatch ? 60 : 0) + (targetMatch ? 40 : 0);
+      };
+      allKnown.sort((a, b) => relevanceScore(b) - relevanceScore(a));
       const digestLines = [];
-      for (const p of allKnown.slice(0, 45)) {
+      for (const p of allKnown.slice(0, 60)) {
         try {
           const c = sharedWritten.has(p) ? sharedWritten.get(p) : await ctx.fs.readFile(p);
           const conn = parseFileConnections(p, c);
@@ -3538,7 +3677,7 @@ export default {
         }
       }
       if (digestLines.length) {
-        chunks.push(`MODULE INTERFACE DIGEST (ALL OTHER SCRIPTS):\n${digestLines.join('\n')}`);
+        chunks.push(`BOUNDED MODULE INTERFACE DIGEST (most relevant files first):\n${digestLines.join('\n')}`);
       }
       return { text: redactSecrets(chunks.join('\n\n---\n\n')), files: [...includedFull] };
     };
@@ -3761,7 +3900,7 @@ CORE VS CODE WORKFLOW (ALWAYS ENFORCED):
 - Surgical Edits: Prefer the native patch_file tool or <<<AURELIA_PATCH>>> for existing files; use the native create_file tool or <<<AURELIA_TOOL>>> for new files. Native edits are staged and verified before applying.
 - Cross-File Integrity: Respect the Blueprint & Repo Map so every import, export, DOM ID, CSS token, and JSON fetch path matches 100%.
 - Project Awareness: Use the PROJECT PROFILE to follow existing frameworks, package managers, conventions, and discovered test scripts; do not assume an unseen file is unnecessary.
-- Validation Honesty: Use run_workspace_check only for a discovered check and wait for explicit user consent. If the editor host has no runner, state that the script was not run; never invent a passing build/test result.
+- Validation Honesty: Use run_workspace_check only for a discovered check and wait for explicit user consent. If the local runner is unpaired or unavailable, state that no result was verified; never invent a passing build/test result.
 ${approach?.workerProtocol ? `${approach.workerProtocol}
 ` : ''}
 ENGINEERING PRINCIPLES:
@@ -4092,7 +4231,7 @@ ${noticeDigest}
             return { ok: true, text: `search("${t.query}"):\n${hits.slice(0, 25).map((h) => `${h.path}:${h.line}: ${h.text}`).join('\n') || 'none'}`, ref: `Searched "${t.query}"` };
           }
           case 'semantic_search': {
-            const hits = await workspaceIndex.query(t.query || '', 6);
+            const hits = await workspaceIndex.query(t.query || '', 6, api.sharedWritten, api.targetFiles);
             const coverage = `${workspaceIndex.indexedCount}/${workspaceIndex.totalCount} files indexed`;
             return { ok: true, text: `semantic_search("${t.query}") [${coverage}]:\n${hits.map((h) => `${h.path} (${h.score.toFixed(2)}): ${h.preview.slice(0, 200)}`).join('\n') || 'none'}`, ref: `Semantic search "${t.query}" (${coverage})` };
           }
@@ -4268,28 +4407,64 @@ ${noticeDigest}
               };
             }
             const runner = ctx.app?.runWorkspaceCheck;
-            if (typeof runner !== 'function') {
-              msg.validationRuns.push({ taskId: api.taskId, check, scriptName, status: 'unavailable', output: 'Editor host runner is unavailable.' });
+            const inspectRunner = ctx.app?.getWorkspaceCheckRunnerInfo;
+            if (typeof runner !== 'function' || typeof inspectRunner !== 'function') {
+              msg.validationRuns.push({ taskId: api.taskId, check, scriptName, status: 'unavailable', output: 'Local project check runner is unavailable.' });
               return {
                 ok: false,
-                text: `NOT RUN: this editor host has no runWorkspaceCheck adapter. The "${scriptName}" script is project-defined and was not executed.`
+                text: `NOT RUN: this editor host has no paired local workspace-check runner. The "${scriptName}" script was not executed.`
               };
+            }
+            let runnerInfo;
+            try {
+              runnerInfo = await inspectRunner.call(ctx.app, {
+                runnerUrl: state.config.workspaceCheckRunnerUrl,
+                runnerToken: workspaceCheckRunnerToken
+              });
+              if (!runnerInfo.scriptNames.includes(scriptName)) {
+                throw new Error(`The paired project's package.json does not contain "${scriptName}". Save package.json and refresh the project profile.`);
+              }
+            } catch (error) {
+              const output = redactSecrets(String(error?.message || error)).slice(0, 360);
+              msg.validationRuns.push({ taskId: api.taskId, check, scriptName, status: 'unavailable', output });
+              return { ok: false, text: `NOT RUN: local check runner is unavailable or unpaired. ${output}` };
             }
             const approved = await ctx.ui.confirm({
               title: `Run project ${check} check?`,
-              message: `Run the project's "${scriptName}" script? Project scripts can execute arbitrary code. Continue only if this workspace is trusted.`,
+              message: `Run "${scriptName}" in "${runnerInfo.rootName}"? Project scripts can execute code, read and write files, and use the network. Continue only if this project is trusted.`,
               confirmLabel: 'Run project script'
             });
             if (!approved) {
               msg.validationRuns.push({ taskId: api.taskId, check, scriptName, status: 'cancelled', output: 'User declined execution.' });
               return { ok: false, text: 'CANCELLED: the user declined to run the project script.' };
             }
-            const result = await runner.call(ctx.app, {
-              kind: check,
-              scriptName,
-              timeoutMs: 120000,
-              signal: state.abortController?.signal
-            });
+            let result;
+            try {
+              result = await runner.call(ctx.app, {
+                kind: check,
+                scriptName,
+                runnerUrl: state.config.workspaceCheckRunnerUrl,
+                runnerToken: workspaceCheckRunnerToken,
+                timeoutMs: 120000,
+                signal: state.abortController?.signal
+              });
+            } catch (error) {
+              const cancelled = Boolean(state.abortController?.signal.aborted);
+              const output = redactSecrets(String(error?.message || error)).slice(0, 360);
+              msg.validationRuns.push({
+                taskId: api.taskId,
+                check,
+                scriptName,
+                status: cancelled ? 'cancelled' : 'unavailable',
+                output: cancelled ? 'User stopped the project check.' : output
+              });
+              return {
+                ok: false,
+                text: cancelled
+                  ? 'CANCELLED: the project check was stopped; no passing result was recorded.'
+                  : `NO VERIFIED RESULT: the local runner did not return a check result. ${output}`
+              };
+            }
             const validation = normalizeCopilotValidationResult(result, {
               taskId: api.taskId,
               check,
@@ -4896,12 +5071,13 @@ DETAILS: Build complete HTML5 shell linking styles/main.css and src/main.js with
       let parsed = parseBoardSynthesis(synth.text);
       let blueprint = parsed.blueprint;
       let tasks = parsed.tasks;
+      const wholeProject = isWholeProjectRequest(goal);
       const initialSpecs = extractBlueprintFileSpecs(blueprint);
       const missingBeforeRepair = getUnassignedBlueprintFiles(initialSpecs, tasks);
+      const initialPlanIssues = getCopilotProjectPlanIssues(blueprint, tasks);
       const needsPlanRepair = Boolean(
         synth.truncated ||
-        (isWholeProjectRequest(goal) && tasks.length < 2 && !initialSpecs.length) ||
-        (isWholeProjectRequest(goal) && missingBeforeRepair.length)
+        (wholeProject && initialPlanIssues.length)
       );
       if (needsPlanRepair) {
         try {
@@ -4910,26 +5086,33 @@ DETAILS: Build complete HTML5 shell linking styles/main.css and src/main.js with
           const repair = await askPool({
             role: 'planner',
             roleLabel: 'Plan Completeness Check',
-            sysPrompt: `Repair an incomplete project plan. Return a complete concise <<<AURELIA_BLUEPRINT>>> with a "## File List" section and 1-file <<<AURELIA_TASK>>> blocks for every required file. Include dependencies, contracts, and acceptance criteria. Do not write code. Ensure the result is complete even if the earlier response was truncated.`,
-            userPrompt: `GOAL:\n${goal}\n\nCURRENT BLUEPRINT:\n${blueprint || '(missing)'}\n\nCURRENT TASKS:\n${tasks.map((task) => `${task.id}: ${task.title} [${(task.files || []).join(', ') || 'unscoped'}]`).join('\n') || '(none)'}\n\nUNASSIGNED FILES:\n${missingBeforeRepair.map((file) => `${file.path}${file.description ? ` — ${file.description}` : ''}`).join('\n') || '(file coverage not yet known)'}\n\nREPO MAP:\n${repoMap}`,
+            sysPrompt: `Repair an incomplete project plan. Return a complete concise <<<AURELIA_BLUEPRINT>>> with a "## File List" section and 1-file <<<AURELIA_TASK>>> blocks for every required file. Include dependencies, contracts, and acceptance criteria. Do not write code. Every task must have exactly one target file; do not emit unscoped tasks. Ensure the result is complete even if the earlier response was truncated.`,
+            userPrompt: `GOAL:\n${goal}\n\nCURRENT PLAN ISSUES:\n${initialPlanIssues.join('\n') || '(only the response was truncated)'}\n\nCURRENT BLUEPRINT:\n${blueprint || '(missing)'}\n\nCURRENT TASKS:\n${tasks.map((task) => `${task.id}: ${task.title} [${(task.files || []).join(', ') || 'unscoped'}]`).join('\n') || '(none)'}\n\nUNASSIGNED FILES:\n${missingBeforeRepair.map((file) => `${file.path}${file.description ? ` — ${file.description}` : ''}`).join('\n') || '(file coverage not yet known)'}\n\nREPO MAP:\n${repoMap}`,
             maxTokens: Math.min(8192, Math.max(4096, 2500 + Math.min(missingBeforeRepair.length || 8, 14) * 350))
           });
           const repaired = parseBoardSynthesis(repair.text);
-          const planScore = (candidate) =>
-            new Set((candidate || []).flatMap((task) => task.files || [])).size * 10 + (candidate || []).length;
-          if (planScore(repaired.tasks) > planScore(tasks)) tasks = repaired.tasks;
-          if (repaired.blueprint && (!blueprint || extractBlueprintFileSpecs(repaired.blueprint).length >= initialSpecs.length)) {
-            blueprint = repaired.blueprint;
+          const repairedBlueprint = repaired.blueprint || blueprint;
+          const planScore = (candidateBlueprint, candidateTasks) => {
+            const issues = getCopilotProjectPlanIssues(candidateBlueprint, candidateTasks);
+            const scopedCount = candidateTasks.filter((task) => Array.isArray(task.files) && task.files.length === 1).length;
+            return extractBlueprintFileSpecs(candidateBlueprint).length * 5 + scopedCount - issues.length * 1000;
+          };
+          if (planScore(repairedBlueprint, repaired.tasks) > planScore(blueprint, tasks)) {
+            blueprint = repairedBlueprint;
+            tasks = repaired.tasks;
           }
           msg.refs.push(
-            `Plan completeness pass${repair.truncated ? ' (response still truncated)' : ''}: ${getUnassignedBlueprintFiles(extractBlueprintFileSpecs(blueprint), tasks).length} planned file(s) remain to be assigned.`
+            `Plan completeness pass${repair.truncated ? ' (response still truncated)' : ''}: ${getCopilotProjectPlanIssues(blueprint, tasks).length} plan issue(s) remain before deterministic coverage.`
           );
         } catch (error) {
           msg.refs.push(`Plan completeness pass unavailable: ${redactSecrets(String(error?.message || error)).slice(0, 240)}`);
         }
       }
 
-      if (!tasks.length || (isWholeProjectRequest(goal) && tasks.length < 2 && !extractBlueprintFileSpecs(blueprint).length)) {
+      if (wholeProject && !extractBlueprintFileSpecs(blueprint).length) {
+        throw new Error('Project planning did not produce a usable file inventory after its completeness pass. No broad, unscoped code generation was started.');
+      }
+      if (!tasks.length && !wholeProject) {
         tasks = [
           { id: 'T1', phase: 'skeleton', title: 'Establish the project structure and entry points', files: [], dependsOn: [], instructions: `Create the minimal project structure required to deliver: ${goal}`, status: 'pending' },
           { id: 'T2', phase: 'module', title: 'Implement the required project modules', files: [], dependsOn: ['T1'], instructions: `Implement the complete features and modules required by: ${goal}`, status: 'pending' },
@@ -4941,6 +5124,10 @@ DETAILS: Build complete HTML5 shell linking styles/main.css and src/main.js with
       tasks = covered.tasks;
       if (covered.added) {
         msg.refs.push(`Deterministic file coverage added ${covered.added} task(s) for blueprint files without an owner.`);
+      }
+      const finalPlanIssues = wholeProject ? getCopilotProjectPlanIssues(blueprint, tasks) : [];
+      if (finalPlanIssues.length) {
+        throw new Error(`Project plan is not safe to execute: ${finalPlanIssues.join(' ')}`);
       }
       if (synth.truncated) msg.refs.push('The architecture response was truncated; the plan received a bounded completeness pass.');
       if (blueprint) {
@@ -6290,6 +6477,7 @@ You can:
           }
           activeProjectRun = null;
         }
+        workspaceIndex.dirty = true;
         state.busy = false;
         state.liveStatus = '';
         state.abortController = null;
@@ -7235,7 +7423,7 @@ You can:
       const sess = activeSession();
       if (!sess.history.length) {
         stream.innerHTML = `<div class="empty-hint" style="margin-top:20px;">
-          <b style="color:var(--gold);">Aurelia Copilot v9.1.0</b><br>
+          <b style="color:var(--gold);">Aurelia Copilot v11.1.0</b><br>
           Capability-routed AI pool • Notice Board • Native tool calling • Delta context.<br>
           Modes: Agent · Plan · Edit (Working Set) · Ask. Inline: Ctrl+K · Alt+\\ · NES.<br><br>
           <span style="font-family:var(--font-mono);font-size:10.5px;">Ctrl+K Inline Edit • Alt+\\ Ghost • Alt+Enter Queue • @workspace @errors @file:</span>
@@ -7956,6 +8144,15 @@ You can:
             <label class="setting-row"><span>Persistent Notice Board (Session Memory)</span><input type="checkbox" id="cm-notes" ${state.config.enableNoticeBoard ? 'checked' : ''} /></label>
             <label class="setting-row"><span>Delta Context Packing (full Turn 1, then deltas only)</span><input type="checkbox" id="cm-delta" ${state.config.enableDeltaContext ? 'checked' : ''} /></label>
             <label class="setting-row"><span>Live-Probe Fix Attempts per Error (circuit breaker)</span><input type="number" id="cm-livecap" min="1" max="10" class="thin-input" style="width:75px" value="${state.config.liveMaxFixAttempts}" /></label>
+            <label class="field-label" for="cm-runner-url">Local Project Check Runner</label>
+            <p style="margin:0 0 6px;color:var(--text-dim);font-size:11px;">Optional Node companion. It only targets the paired local folder; each project script still requires confirmation.</p>
+            <div style="display:flex;gap:6px;align-items:center;margin-bottom:4px;">
+              <input id="cm-runner-url" class="thin-input" style="flex:1;min-width:180px" value="${esc(state.config.workspaceCheckRunnerUrl)}" placeholder="http://127.0.0.1:49173" autocomplete="off" />
+              <button class="btn-ghost-sm" id="cm-runner-test">Test Runner Connection</button>
+            </div>
+            <label class="field-label" for="cm-runner-token">Pairing Token</label>
+            <input id="cm-runner-token" type="password" class="thin-input" style="width:100%;margin-bottom:4px" value="${esc(workspaceCheckRunnerToken)}" autocomplete="new-password" spellcheck="false" />
+            <p id="cm-runner-status" role="status" aria-live="polite" style="min-height:16px;margin:0 0 6px;color:var(--text-dim);font-size:11px;"></p>
             <label class="field-label" for="cm-inst">Custom Instructions</label>
             <textarea id="cm-inst" class="thin-input" rows="2" placeholder="Optional global instructions for Copilot…">${esc(state.config.customInstructions)}</textarea>
           `;
@@ -7974,6 +8171,24 @@ You can:
               await probeProviderHealth();
             } catch (error) {
               ctx.ui.toast(`Provider probe failed: ${redactSecrets(String(error?.message || error)).slice(0, 180)}`, 'error');
+            }
+          };
+          body.querySelector('#cm-runner-test').onclick = async () => {
+            const status = body.querySelector('#cm-runner-status');
+            status.textContent = 'Checking local runner and project fingerprint…';
+            try {
+              if (typeof ctx.app?.getWorkspaceCheckRunnerInfo !== 'function') {
+                throw new Error('This editor host does not provide the workspace-check bridge.');
+              }
+              const candidateToken = body.querySelector('#cm-runner-token').value.trim();
+              const info = await ctx.app.getWorkspaceCheckRunnerInfo({
+                runnerUrl: body.querySelector('#cm-runner-url').value,
+                runnerToken: candidateToken
+              });
+              workspaceCheckRunnerToken = candidateToken;
+              status.textContent = `Connected to ${info.rootName}; ${info.scriptNames.length} root package script(s) discovered.`;
+            } catch (error) {
+              status.textContent = redactSecrets(String(error?.message || error)).slice(0, 220);
             }
           };
           body.querySelector('#cm-bcsv').onclick = () => fb.click();
@@ -8029,6 +8244,8 @@ You can:
             state.config.enableNoticeBoard = body.querySelector('#cm-notes').checked;
             state.config.enableDeltaContext = body.querySelector('#cm-delta').checked;
             state.config.liveMaxFixAttempts = clampCopilotInteger(body.querySelector('#cm-livecap').value, 1, 10, 3);
+            state.config.workspaceCheckRunnerUrl = body.querySelector('#cm-runner-url').value.trim();
+            workspaceCheckRunnerToken = body.querySelector('#cm-runner-token').value.trim();
             state.config.customInstructions = body.querySelector('#cm-inst').value;
             persist();
             ghostStatus.update(state.config.ghostEnabled ? 'Copilot: Ghost ON' : 'Copilot: Ghost OFF');

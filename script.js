@@ -42,6 +42,46 @@ const PREVIEWABLE_EXTS = new Set(['html', 'htm', 'md', 'markdown', 'svg']);
 const EDITOR_FONT_MIN = 10;
 const EDITOR_FONT_MAX = 22;
 
+const WORKSPACE_CHECK_CATEGORIES = Object.freeze({
+  test: ['test', 'test:unit'],
+  lint: ['lint'],
+  typecheck: ['typecheck', 'type-check'],
+  build: ['build']
+});
+const WORKSPACE_CHECK_SCRIPT_NAME = /^[A-Za-z0-9][A-Za-z0-9:_-]{0,63}$/;
+
+const normalizeWorkspaceCheckRunner = ({ runnerUrl, runnerToken } = {}) => {
+  let url;
+  try {
+    url = new URL(String(runnerUrl || ''));
+  } catch {
+    throw new Error('Enter the local runner URL, such as http://127.0.0.1:49173.');
+  }
+  if (
+    url.protocol !== 'http:' ||
+    url.hostname !== '127.0.0.1' ||
+    !url.port ||
+    url.username ||
+    url.password ||
+    (url.pathname !== '/' && url.pathname !== '') ||
+    url.search ||
+    url.hash
+  ) {
+    throw new Error('The runner URL must be a plain http://127.0.0.1:<port> loopback address.');
+  }
+  const token = String(runnerToken || '').trim();
+  if (token.length < 32 || token.length > 128) {
+    throw new Error('Enter the pairing token printed by the local runner (32–128 characters).');
+  }
+  return { baseUrl: url.origin, token };
+};
+
+const hashWorkspaceManifest = async (sourceBytes) => {
+  if (!globalThis.crypto?.subtle) throw new Error('Web Crypto is unavailable; open Aurelia Code on localhost or HTTPS.');
+  const digest = await crypto.subtle.digest('SHA-256', sourceBytes);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+};
+
 /* Escapes text for safe use in text nodes AND quoted attributes (& must be first) */
 const escapeHtml = (str = '') =>
   String(str ?? '')
@@ -2985,6 +3025,101 @@ class AureliaEditor {
     this.commands = new CommandRegistry();
     this.ui = new UIManager(this);
     this.plugins = new PluginManager(this);
+  }
+
+  async getWorkspaceCheckRunnerInfo(config) {
+    if (this.fs.mode !== 'native' || !this.fs.getNativeRootHandle()) {
+      throw new Error('Open the project as a local folder before connecting a check runner.');
+    }
+    if (this.ui.tabs.get('package.json')?.dirty) {
+      throw new Error('Save package.json before connecting or running a project check.');
+    }
+    const { baseUrl, token } = normalizeWorkspaceCheckRunner(config);
+    const manifestHandle = await this.fs.getNativeRootHandle().getFileHandle('package.json');
+    const manifestFile = await manifestHandle.getFile();
+    if (manifestFile.size > 1024 * 1024) throw new Error('Root package.json exceeds the 1 MB runner limit.');
+    const manifestBytes = await manifestFile.arrayBuffer();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    let response;
+    try {
+      response = await fetch(`${baseUrl}/api/info`, {
+        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'omit',
+        cache: 'no-store',
+        redirect: 'error',
+        referrerPolicy: 'no-referrer',
+        signal: controller.signal
+      });
+    } catch (error) {
+      if (controller.signal.aborted) {
+        throw new Error('The local check runner did not respond within five seconds.');
+      }
+      throw new Error(`Could not reach the local check runner: ${error.message}`);
+    } finally {
+      clearTimeout(timeout);
+    }
+    const info = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(info.error || `Runner returned HTTP ${response.status}.`);
+    const manifestHash = await hashWorkspaceManifest(manifestBytes);
+    if (info.version !== 1 || typeof info.rootName !== 'string' || typeof info.manifestHash !== 'string') {
+      throw new Error('The local check runner returned an unsupported response.');
+    }
+    if (info.rootName.toLowerCase() !== this.fs.workspaceName.toLowerCase()) {
+      throw new Error(`Runner project "${info.rootName}" does not match the open folder "${this.fs.workspaceName}".`);
+    }
+    if (info.manifestHash !== manifestHash) {
+      throw new Error('Runner package.json does not match the open local folder. Recheck the runner --root path.');
+    }
+    return {
+      rootName: info.rootName,
+      scriptNames: Array.isArray(info.scriptNames) ? info.scriptNames.filter((name) => typeof name === 'string') : [],
+      manifestHash,
+      baseUrl
+    };
+  }
+
+  async runWorkspaceCheck({ kind, scriptName, runnerUrl, runnerToken, signal } = {}) {
+    if (!Object.hasOwn(WORKSPACE_CHECK_CATEGORIES, kind) ||
+        typeof scriptName !== 'string' ||
+        !WORKSPACE_CHECK_SCRIPT_NAME.test(scriptName) ||
+        !WORKSPACE_CHECK_CATEGORIES[kind].some((alias) =>
+          scriptName === alias || scriptName.startsWith(`${alias}:`)
+        )) {
+      throw new Error('Only a discovered test, lint, typecheck, or build script may run.');
+    }
+    const info = await this.getWorkspaceCheckRunnerInfo({ runnerUrl, runnerToken });
+    if (!info.scriptNames.includes(scriptName)) {
+      throw new Error(`Script "${scriptName}" is not present in the paired project's package.json.`);
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(new Error('Workspace check request timed out.')), 125_000);
+    const onAbort = () => controller.abort(signal.reason);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+    try {
+      const response = await fetch(`${info.baseUrl}/api/check`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${String(runnerToken).trim()}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ kind, scriptName, manifestHash: info.manifestHash }),
+        credentials: 'omit',
+        cache: 'no-store',
+        redirect: 'error',
+        referrerPolicy: 'no-referrer',
+        signal: controller.signal
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || `Runner returned HTTP ${response.status}.`);
+      if (typeof result.ok !== 'boolean') throw new Error('The local runner returned an invalid check result.');
+      return result;
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener('abort', onAbort);
+    }
   }
 
   describePluginAPI() {

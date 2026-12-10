@@ -25,6 +25,7 @@ const {
   getUnblockedTaskIndexes,
   hasCopilotBlockingWiringIssues,
   getCopilotFailedValidationChecks,
+  getCopilotProjectPlanIssues,
   getCopilotUnrunValidationChecks,
   hashCopilotFileContent,
   inspectTaskGraph,
@@ -221,6 +222,12 @@ test('provider failures keep network, quota, timeout, auth, and config errors di
   assert.equal(classifyCopilotProviderFailure({ message: 'Failed to fetch', retryable: true }).category, 'network');
   assert.equal(classifyCopilotProviderFailure({ message: 'Timeout', retryable: true }).category, 'timeout');
   assert.equal(classifyCopilotProviderFailure({ status: 401 }).category, 'authentication');
+  assert.deepEqual(classifyCopilotProviderFailure({ status: 500 }), {
+    category: 'provider_unavailable',
+    retryable: true,
+    cooldown: true
+  });
+  assert.deepEqual(classifyCopilotProviderFailure({ status: 503, retryable: false }).retryable, true);
   assert.equal(classifyCopilotProviderFailure({ status: 400 }).retryable, false);
   assert.deepEqual(getCopilotFailedValidationChecks([
     { taskId: 't1', check: 'test', status: 'fail' },
@@ -282,6 +289,27 @@ test('blueprint coverage creates one scoped task per unassigned planned file', (
     [['src/state.js'], ['shell']]
   ]);
   assert.ok(result.tasks.every((task) => task.files.length <= 1));
+});
+
+test('whole-project plan quality requires inventory coverage, unique owners, scopes, and a valid graph', () => {
+  const blueprint = ['## File List', '- `index.html` — shell', '- `src/main.js` — entry'].join('\n');
+  assert.deepEqual(getCopilotProjectPlanIssues(blueprint, [
+    { id: 'shell', files: ['index.html'], dependsOn: [] },
+    { id: 'entry', files: ['src/main.js'], dependsOn: ['shell'] }
+  ]), []);
+  assert.deepEqual(getCopilotProjectPlanIssues(blueprint, [
+    { id: 'all', files: ['index.html', 'src/main.js'], dependsOn: [] }
+  ]), []);
+
+  const issues = getCopilotProjectPlanIssues(blueprint, [
+    { id: 'shell', files: ['index.html'], dependsOn: ['missing'] },
+    { id: 'duplicate', files: ['index.html'], dependsOn: [] },
+    { id: 'broad', files: [], dependsOn: [] }
+  ]);
+  assert.ok(issues.some((issue) => /exactly one file/.test(issue)));
+  assert.ok(issues.some((issue) => /multiple task owners/.test(issue)));
+  assert.ok(issues.some((issue) => /Task graph is invalid/.test(issue)));
+  assert.ok(getCopilotProjectPlanIssues('', []).some((issue) => /no parseable project file inventory/.test(issue)));
 });
 
 test('multi-file tasks become serial single-file tasks with dependencies remapped', () => {
