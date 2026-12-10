@@ -54,7 +54,7 @@ Wired via: `<link rel="icon" type="image/svg+xml">` + `<link rel="icon" sizes="4
 - Fixed: `theme_color` `#d4af37` → `#0b0b0e` (matches the menubar — the installed window title bar now blends seamlessly with the app chrome; the `<meta name="theme-color">` and a new `<meta name="color-scheme">` were aligned to match).
 - Icons: 11 `any` + 3 `maskable` entries with accurate `sizes`/`type`/`purpose` (the combined `any maskable` entry removed).
 
-### 2.3 Service worker (`sw.js`, cache v6)
+### 2.3 Service worker (`sw.js`, cache v15)
 
 - **Pre-cache:** the complete app shell (25 entries, including the installed app and shortcut icons) on `install` — activation only after the whole new shell is cached (atomic, never half-updated).
 - **Controlled updates:** no auto-`skipWaiting`. A waiting update surfaces as a gold "Reload" toast (12 s); clicking posts `SKIP_WAITING`; `controllerchange` reloads the page exactly once and only when a controller existed before (first install never reloads). If the toast is ignored, the waiting worker still activates on the next app start — nobody is ever stuck on stale assets.
@@ -77,7 +77,7 @@ Wired via: `<link rel="icon" type="image/svg+xml">` + `<link rel="icon" sizes="4
 - `node --check` clean on `script.js` / `sw.js`; `manifest.json` parses; **all 25 asset references across HTML/manifest/SW exist on disk** (script-checked).
 - Headless Chromium: SW registered & active; manifest fetches and parses (14 icons, standalone); zero console errors, zero page errors.
 - **Offline reload works** — after `set_offline(true)` + reload, the app shell, tree, tabs and editor render from cache.
-- The original PWA gate shipped an empty `plugins.json` discovery file to remove a 404; the current workspace does not include that optional file. Plugin discovery handles its absence, and `no-store` keeps it out of the service-worker cache.
+- `plugins.json` is checked in as an empty optional discovery manifest, preventing a startup 404. Plugin discovery remains `no-store` and is skipped when offline.
 - Every precached URL returns 200 from a local server (verified via served headless run).
 
 ---
@@ -386,7 +386,7 @@ Because the service worker caches styles cache-first, the shell cache version wa
 
 ### Supplementary visual inventory & 1% pass — 2026-12-10
 
-A third cross-check compared the broad inventory with the static shell, dynamic UI templates, and live preview states. It separates sub-elements that were previously grouped together and records a small refinement for each. Existing dark/gold styling, controls, and content remain intact. The CSS refinement is included in service-worker cache `aurelia-editor-v14` so installed clients can receive it.
+A third cross-check compared the broad inventory with the static shell, dynamic UI templates, and live preview states. It separates sub-elements that were previously grouped together and records a small refinement for each. Existing dark/gold styling, controls, and content remain intact. The CSS refinement is included in service-worker cache `aurelia-editor-v15` so installed clients can receive it.
 
 | Visual sub-element | Role and state | Individual 1% refinement |
 |---|---|---|
@@ -452,7 +452,7 @@ A third cross-check compared the broad inventory with the static shell, dynamic 
 
 ### Follow-up reliability pass — 2026-12-09
 
-The app remains a dependency-free single-page editor: `index.html` is the shell, `style.css` the visual system, `script.js` contains helpers, IndexedDB handle persistence, EventBus, StorageService, FileSystemManager, CommandRegistry, UIManager, PluginManager, AureliaEditor and boot wiring; `manifest.json` describes installation and file handling; `sw.js` (cache v6, 25 precache entries) owns offline caching and controlled updates; `icons/` supplies app and shortcut artwork. `plugins.json` is not present in the current workspace; plugin discovery remains optional and its absence does not block boot. The detailed per-element inventories above remain the module-level review.
+The app remains a dependency-free single-page editor: `index.html` is the shell, `style.css` the visual system, `script.js` contains helpers, IndexedDB handle persistence, EventBus, StorageService, FileSystemManager, CommandRegistry, UIManager, PluginManager, AureliaEditor and boot wiring; `manifest.json` describes installation and file handling; `sw.js` (cache v15, 25 precache entries) owns offline caching and controlled updates; `icons/` supplies app and shortcut artwork. `plugins.json` is present as an empty optional discovery manifest. The detailed per-element inventories above remain the module-level review.
 
 One lifecycle edge case was corrected in `PluginManager`: plugin disposers now run sequentially in reverse registration order and are awaited both after unload and when activation fails. This makes async teardown deterministic and ensures rejected cleanup promises are logged and isolated like synchronous cleanup errors. The `ctx.*` plugin API shape and normal synchronous-plugin behavior are unchanged; the plugin guide now documents awaited async cleanup.
 
@@ -461,3 +461,179 @@ One lifecycle edge case was corrected in `PluginManager`: plugin disposers now r
 ### Copilot project integration
 
 `copilot_plugin.js` is now a standalone optional plugin in the project root; the editor's existing plugin manager can load it, but the app does not auto-enable it. `COPILOT_ARCHITECTURE.md` documents its provider, planning, tool, edit, and verification boundaries. Focused Node tests in `copilot_plugin.test.mjs` cover path safety, write scope, task graph validation, and dependency readiness. Planned tasks with declared files are write-scoped; research steps and Ask mode cannot stage writes. Unscoped tasks are serialized to avoid racing scoped file owners.
+
+### Cycle 1 incremental verification
+
+The optional plugin manifest is now present, removing the previous startup 404 while preserving fresh (`no-store`) plugin discovery. The service-worker cache is v15 for the shell styling and semantics update; the dynamic optional manifest remains outside the cache. The two clickable status-bar items are native buttons with explicit accessible action names and retain the existing compact visual styling. Browser inspection confirmed a clean reload, both button semantics, and keyboard activation of the Go to Line action.
+
+The local runner's bounded JSON reader now returns a usable HTTP 413 response for oversized request bodies instead of destroying the request socket. It stops retaining chunks after the limit is reached. A regression assertion covers this response. The full test suite passes (27 tests); JavaScript syntax, manifest asset paths, plugin-manifest shape, and service-worker revision also pass their checks.
+
+## Cycle 1 — project-wide file ledger
+
+This ledger snapshots **42 project files**: 16 root files, 21 icon assets, and 5 files under `.impeccable/`. The detailed method inventories for `script.js`, `benchmark_plugin.js`, and `copilot_plugin.js` remain in this document's sections above, `BENCHMARK_PLUGIN_INVENTORY.md`, and `COPILOT_ARCHITECTURE.md`; entries below link every file to its definition, goal, and the specific refinement or verification outcome. "Retained" means an item was inspected and left unchanged where an arbitrary edit would add risk without a measurable benefit.
+
+### List A — functions and systems
+
+| Item & file | Definition and goal | Cycle 1 refinement or verified disposition |
+|---|---|---|
+| Editor shell — `index.html` | Static semantic shell and control slots for menus, explorer, tabs, editing, preview, plugins, panels, and status. Goal: provide one stable host structure for the editor and plugins. | Converted `status-plugins` and `status-cursor` from clickable spans to labeled native buttons; existing IDs and command bindings remain intact. |
+| Runtime — `script.js` | Helpers, events, storage, filesystem, commands, UI, plugin manager, editor host, local-check bridge, and boot lifecycle. Goal: own deterministic editor state and expose the documented plugin API. | Existing per-method refinements remain itemized in §§0–7 above. The status button bindings retain their IDs; runner calls remain bounded and explicit. |
+| Visual system — `style.css` | Design tokens and rules for editor chrome, controls, dialogs, previews, panels, responsive states, and motion. Goal: keep the dark/gold system consistent and usable at the supported viewport widths. | Added a narrowly scoped native-button reset for the two status actions; rendered checks found no horizontal overflow at 320, 390, or 1440 CSS pixels. |
+| Install metadata — `manifest.json` | PWA identity, launch behavior, icons, file handlers, and shortcuts. Goal: install and open Aurelia Code consistently as a desktop/mobile web app. | References and paths were parsed and checked; existing 11 `any` and 3 `maskable` icon declarations were retained. |
+| Optional plugin registry — `plugins.json` | Empty `plugins` list consumed by optional network-fresh plugin discovery. Goal: make the optional manifest explicit without auto-loading plugins. | Added `{ "plugins": [] }`; this removes the missing-resource 404 and does not change saved/enabled plugin state. |
+| Offline lifecycle — `sw.js` | App-shell precache, old-cache cleanup, navigation refresh, and user-controlled update activation. Goal: keep offline use deterministic and avoid mid-session asset swaps. | Bumped cache to `aurelia-editor-v15` for shell changes; retained 25 shell entries and kept `no-store` plugin discovery outside the cache. |
+| Copilot implementation — `copilot_plugin.js` | Provider selection, planning, task graph, project memory, workspace indexing, guarded tools, staged edits, preview, and assistant UI. Goal: coordinate reliable project-wide work without bypassing editor write controls. | Function-level list and capability boundaries remain documented in `COPILOT_ARCHITECTURE.md`; the current pass found no evidence justifying broad changes. |
+| Copilot tests — `copilot_plugin.test.mjs` | Node tests for path guards, task graphs, scoped writes, project coverage, recovery, wiring, and validation results. Goal: lock deterministic Copilot behaviors independently of model output. | Existing focused cases retained; full suite passes. |
+| Copilot inventory — `COPILOT_ARCHITECTURE.md` | Behavioral, module, capability, visual, coordination, and limitation documentation. Goal: state actual guarantees and boundaries without claiming VS Code parity. | Updated in the preceding runner integration; Cycle 1 findings are cross-referenced here rather than duplicated. |
+| Benchmark implementation — `benchmark_plugin.js` | Ten provider adapters, discovery, key import, deterministic exam, retry engine, CSV export, dashboard, commands, and cleanup. Goal: benchmark configured model services and report real results. | Detailed function and UI inventory remains in `BENCHMARK_PLUGIN_INVENTORY.md`; no provider endpoint or scoring behavior was changed in this cycle. |
+| Benchmark tests — `benchmark_plugin.test.mjs` | Tests benchmark startup, defaults, and CSV key-export opt-in. Goal: preserve safe defaults and plugin registration behavior. | Retained; syntax and full test suite pass. |
+| Benchmark inventory — `BENCHMARK_PLUGIN_INVENTORY.md` | Per-adapter, helper, event, visual-state, and refinement ledger. Goal: make benchmark behavior auditable without re-reading it as an opaque plugin. | Retained as the method-level source for this file ledger. |
+| Runner — `workspace_check_runner.mjs` | Loopback HTTP companion; parses CLI options, validates project scripts, pairs the exact origin/token, checks manifest fingerprints, and executes approved npm scripts with time/output limits. Goal: permit real local checks without exposing a general shell to the browser. | `readJsonBody` now rejects once at the 4 KiB request bound and lets the server return HTTP 413; it no longer destroys the socket or retains subsequent chunks. |
+| Runner tests — `workspace_check_runner.test.mjs` | Integration coverage for allowlisted scripts, manifest validation, authentication/origin, real npm results, bounded output, failures, and lifecycle suppression. Goal: verify observable runner behavior with temporary fixture projects. | Added oversized-body/413 regression coverage; all four runner test groups pass. |
+| Runner setup guide — `WORKSPACE_CHECK_RUNNER.md` | User-facing pairing, consent, limits, and trust instructions. Goal: explain setup and the fact that selected project scripts remain arbitrary trusted code. | Checked against the implementation; existing scope limitations remain accurate. |
+| Main audit — `AUDIT.md` | Primary editor function, visual, PWA, and verification inventory. Goal: preserve prior line-level review findings and their applied refinements. | Corrected cache/manifest statements and appended this cross-file ledger and current verification. |
+| Historical report ignore rules — `.impeccable/audit/.gitignore` | Keeps generated audit output from being treated as project source. Goal: control persistence of local review artifacts. | Retained; the adjacent dated report describes Copilot v8 and is historical evidence only, not a current score. |
+| Historical Copilot report — `.impeccable/audit/2026-12-10T00-03-00Z__copilot-plugin-js.md` | Earlier generated plugin audit snapshot. Goal: preserve the historical review record. | Retained without presenting its v8 findings as current; current behavior is represented by `COPILOT_ARCHITECTURE.md`. |
+| Screenshot ignore rules — `.impeccable/shots/.gitignore` | Controls generated screenshot persistence. Goal: keep local render captures from polluting source changes. | Retained; current browser captures were used for inspection, not written as replacement goldens. |
+| Desktop screenshot — `.impeccable/shots/1440x900.png` | Prior full-editor desktop visual reference. Goal: preserve a comparison point for the incumbent dark/gold layout. | Individually inspected; kept unchanged as a historical baseline. |
+| Narrow screenshot — `.impeccable/shots/390x844.png` | Prior narrow/mobile visual reference. Goal: preserve a comparison point for compact editor composition. | Individually inspected; kept unchanged as a historical baseline. |
+
+#### Runner constituent functions — individual purpose and Cycle 1 pass
+
+| Function or data item in `workspace_check_runner.mjs` | Definition and goal | Cycle 1 refinement |
+|---|---|---|
+| `RUNNER_VERSION`, `MAX_OUTPUT_BYTES`, `MAX_MANIFEST_BYTES`, `MAX_TIMEOUT_MS` | Public protocol version and hard resource bounds. | Retained explicit ceilings; no redundant configuration was introduced. |
+| `CHECK_ALIASES`, `SCRIPT_NAME_PATTERN`, `MAX_REQUEST_BYTES` | Category-to-script mapping, safe script-name grammar, and request-body limit. | Retained narrow allowlists; request limit now produces a proper 413 response. |
+| `isAllowedScriptName` | Rejects names outside the bounded alphanumeric/colon/underscore/hyphen grammar. | Retained; tests cover shell punctuation and leading hyphens. |
+| `scriptMatchesCheck` | Ensures a discovered name matches the requested check category. | Retained; tests cover aliases, category mismatch, and unknown categories. |
+| `readProjectManifest` | Rejects symlink/non-file/oversized manifests, strips a UTF-8 BOM, parses scripts, and hashes raw bytes. | Retained; tests cover BOM, symlinks, filtering, and fingerprints. |
+| `sendJson` | Sends bounded structured responses with JSON, no-store, and nosniff headers. | Retained; 413 path now reaches this response helper reliably. |
+| `safeEqual` | Compares bearer tokens/fingerprints only after equal-length checks using timing-safe comparison. | Retained; length check avoids invalid `timingSafeEqual` calls. |
+| `readJsonBody` | Parses request JSON while bounding retained bytes and translating parse/size errors to HTTP statuses. | Fixed one-shot rejection and removed socket destruction; stops retaining chunks after rejection. |
+| `killProcessTree` | Stops child processes and descendants using platform-appropriate process-tree handling. | Retained; existing timeout/disconnect cleanup remains covered by the runner design. |
+| `executeNpmScript` | Invokes Node's npm CLI without shell interpolation, caps output, enforces timeout, and returns exit metadata. | Retained; selected script names remain allowlisted and are passed as a single argv value. |
+| `createWorkspaceCheckServer` | Validates origin/token/root/CLI, applies loopback/Host/Origin/auth gates, serves info/check routes, serializes runs, and cancels disconnected checks. | Retained; no arbitrary command endpoint was added. |
+| `parseArgs` | Accepts only `--root`, `--origin`, `--port`, and `--npm-cli` and bounds the port. | Retained; invalid and incomplete arguments fail explicitly. |
+| Main-module startup/shutdown | Starts on IPv4 loopback, prints pairing instructions, and closes on SIGINT/SIGTERM. | Retained; setup errors remain explicit on stderr. |
+
+### List B — visual and graphic assets
+
+The full static and dynamic UI inventory remains in §4 and in the benchmark/Copilot inventories above. The following file-level list records each shipped graphic separately; each is part of the existing Aurelia dark/gold `</>` identity, and each filename's size/purpose is checked against the HTML or manifest references.
+
+| Visual item & file | Definition and goal | Cycle 1 refinement or verified disposition |
+|---|---|---|
+| Vector favicon — `icons/favicon.svg` | Scalable browser-tab mark. Goal: remain crisp at browser favicon sizes. | Individually inspected; preserve the thin gold mark and dark field, no unsupported redesign. |
+| Master vector — `icons/icon.svg` | Source-like scalable app mark. Goal: provide a consistent reusable identity geometry. | Individually inspected; preserve shared chevrons/slash geometry. |
+| Legacy favicon — `icons/favicon.ico` | Multi-resolution 16/32/48px browser icon. Goal: support clients that do not use the SVG favicon. | Opened and visually inspected at 48px; mark is present and legible. |
+| Apple touch icon — `icons/apple-touch-icon.png` | 180px full-bleed touch-screen icon. Goal: represent the app on iOS home screens. | Individually inspected and reference-checked; retain the safe inset and full-bleed surface. |
+| App icon 16 — `icons/icon-16.png` | 16px `any` icon. Goal: maintain mark legibility at the smallest browser size. | Individually inspected; existing per-size stroke tuning retained. |
+| App icon 32 — `icons/icon-32.png` | 32px `any` icon. Goal: support standard browser and OS small-icon slots. | Individually inspected; existing per-size stroke tuning retained. |
+| App icon 48 — `icons/icon-48.png` | 48px `any` icon. Goal: supply desktop/browser icon consumers. | Individually inspected; existing per-size stroke tuning retained. |
+| App icon 72 — `icons/icon-72.png` | 72px `any` icon. Goal: cover intermediate raster consumers. | Individually inspected; existing per-size stroke tuning retained. |
+| App icon 96 — `icons/icon-96.png` | 96px `any` icon. Goal: cover app shortcut and launcher use. | Individually inspected; existing per-size stroke tuning retained. |
+| App icon 128 — `icons/icon-128.png` | 128px `any` icon. Goal: cover desktop launcher scaling. | Individually inspected; existing per-size stroke tuning retained. |
+| App icon 144 — `icons/icon-144.png` | 144px `any` icon. Goal: support legacy tile-size consumers. | Individually inspected; existing per-size stroke tuning retained. |
+| App icon 152 — `icons/icon-152.png` | 152px `any` icon. Goal: support legacy iOS/launcher sizing. | Individually inspected; existing per-size stroke tuning retained. |
+| App icon 192 — `icons/icon-192.png` | 192px `any` icon. Goal: supply the baseline install icon size. | Individually inspected; existing per-size stroke tuning retained. |
+| App icon 384 — `icons/icon-384.png` | 384px `any` icon. Goal: supply larger launcher scaling without upsampling. | Individually inspected; existing per-size stroke tuning retained. |
+| App icon 512 — `icons/icon-512.png` | 512px `any` icon. Goal: supply high-resolution install and store consumers. | Individually inspected; existing per-size stroke tuning retained. |
+| Maskable icon 192 — `icons/maskable-192.png` | 192px maskable full-bleed icon. Goal: preserve the identity inside launcher masks. | Individually inspected; existing safe-zone scale retained. |
+| Maskable icon 384 — `icons/maskable-384.png` | 384px maskable full-bleed icon. Goal: retain crispness for high-density masks. | Individually inspected; existing safe-zone scale retained. |
+| Maskable icon 512 — `icons/maskable-512.png` | 512px maskable full-bleed icon. Goal: cover high-resolution install surfaces. | Individually inspected; existing safe-zone scale retained. |
+| New-file shortcut — `icons/shortcut-new-file.png` | 96px shortcut glyph. Goal: distinguish the New File app action. | Individually inspected; retain shared gold-on-dark icon language. |
+| Open-folder shortcut — `icons/shortcut-open-folder.png` | 96px shortcut glyph. Goal: distinguish local-folder opening. | Individually inspected; retain shared gold-on-dark icon language. |
+| Palette shortcut — `icons/shortcut-palette.png` | 96px shortcut glyph. Goal: identify command-palette launch. | Individually inspected; retain shared gold-on-dark icon language. |
+
+The text-free icon variants were not individually redrawn: they already passed non-blank/dimension/reference checks and share one coherent mark. The actual rendered editor was additionally inspected at desktop and narrow widths; it showed no document-width overflow. No static screenshot fixture was overwritten.
+
+## Cycle 2 — expanded state and interaction inventory
+
+This pass expands the Cycle 1 lists with implicit flows and edge states that are not individual files: network-dependent discovery, bounded request ingestion, user-consented check execution, cancellation, focus, and narrow-screen composition. Existing function inventories remain the baseline; the following additions record newly verified boundaries and the individual refinement for each.
+
+### Expanded List A — new state/data-flow items
+
+| Item & location | Definition and goal | Cycle 2 individual refinement |
+|---|---|---|
+| Optional plugin discovery — `script.js: PluginManager.restoreAll` + `plugins.json` | Fetches the plugin URL list with `no-store`; skips discovery when offline, then loads persisted enabled plugins independently. Goal: avoid stale plugin lists and keep optional discovery from preventing boot. | Added the empty manifest so normal online boot does not make a failing request; the offline skip and per-plugin error isolation remain. |
+| Check consent-to-result flow — `copilot_plugin.js`, `script.js`, `workspace_check_runner.mjs` | Copilot discovers an eligible script, checks the paired root fingerprint, obtains per-script user confirmation, runs the process, and records the real result. Goal: preserve a clear user approval boundary from proposal through execution. | Kept each gate distinct; the runner accepts only category-matched script names and the frontend does not convert unavailable/cancelled outcomes into success. |
+| HTTP request intake state — `workspace_check_runner.mjs: readJsonBody` | Streams JSON through `data`, `end`, and `error` events while tracking byte count and parsed state. Goal: bound memory and return a deterministic client error for malformed/oversized requests. | Added one-shot settlement and stopped buffering after rejection; oversized input now receives HTTP 413 rather than a reset connection. |
+| Check execution lifecycle — `workspace_check_runner.mjs: createWorkspaceCheckServer/executeNpmScript` | Validates request, serializes active runs, spawns npm, collects capped output, and cleans up on timeout, disconnect, or shutdown. Goal: prevent concurrent/unbounded execution and return truthful process status. | Regression test now verifies the adjacent request-limit failure mode; existing single-run lock, 120-second cap, and process-tree cleanup are retained. |
+| Project identity refresh — `workspace_check_runner.mjs: readProjectManifest` + browser bridge | Hashes current root manifest during pairing and again immediately before execution. Goal: refuse to run a script selected from a stale project manifest. | Retained raw-byte SHA-256 comparison and explicit reconnect error; test confirms stale fingerprints are rejected. |
+| Offline shell update flow — `sw.js` + `script.js` update UI | Installs a complete versioned shell, waits for user action before activation, prunes old caches, and reloads only when the controller changes. Goal: avoid mid-session swaps and partially cached upgrades. | Retained atomic precache and explicit reload action; cache v15 reflects the current shell while dynamic/no-store requests remain excluded. |
+| Status command dispatch — `index.html` + `script.js:UIManager.#bindEvents/CommandRegistry` | The Plugins and cursor status actions dispatch `plugins.manage` and `go.line`. Goal: keep status information actionable without introducing separate command logic. | Native buttons now expose keyboard activation and explicit action names while preserving the original IDs and command handlers. |
+| Historical evidence selection — `.impeccable/audit/*` + current architecture docs | Older generated reports retain prior version snapshots and may no longer describe shipped behavior. Goal: prevent stale findings from being mistaken for current verification. | Current results now point to the V11.1 architecture inventory; the v8 report is explicitly labeled historical in the file ledger. |
+
+### Expanded List B — interaction and responsive states
+
+| Item & location | Definition and goal | Cycle 2 individual refinement |
+|---|---|---|
+| Status action keyboard state — `index.html#status-plugins`, `#status-cursor` | Idle, hover, keyboard focus, and activated states for two footer actions. Goal: let pointer and keyboard users manage plugins or jump to a line. | Both are semantic buttons with action-specific accessible names; the existing shared visible focus ring and gold hover state apply. |
+| Status action base appearance — `style.css:.statusbar button.status-item` | User-agent button chrome could otherwise add borders/backgrounds and shift the compact footer. Goal: make semantic buttons visually match the old text controls. | Reset only native button font/color/background/border; keep the existing 24px target, spacing, hover tint, and global focus ring. |
+| Status bar at compact widths — `style.css` responsive rules | Prioritizes cursor/language while suppressing secondary fields where space is constrained. Goal: keep the main location and language readable without wrapping the workbench. | Checked 320px and 390px viewports; document and status widths match viewport, with no horizontal overflow. |
+| Menu and plugin-pane mobile composition — `style.css` plus plugin host templates | Scrollable compact menu, constrained toolbar, and plugin-pane overlay can alter what remains visible on small screens. Goal: preserve access to editor actions without forcing a desktop-width canvas. | Reviewed at 320px and confirmed intentional plugin overlay behavior; existing scrollable controls and minimum targets retained. |
+| Icon fallback state — `index.html` icon links + `icons/favicon.ico` | SVG, ICO, and touch-icon paths provide fallback surfaces across browser/platform capabilities. Goal: retain a recognizable identity where SVG support differs. | Opened the ICO directly and confirmed the 48px artwork; all linked assets resolve in the manifest/path check. |
+| Motion and reduced-motion states — `style.css` keyframes and media query | Menu, dirty-tab, modal, toast, and resizer feedback have active and reduced-motion variants. Goal: communicate state without making motion required. | Existing brief transitions and reduced-motion override retained; current button changes rely on native focus and existing hover feedback, not added animation. |
+
+## Cycle 3 — constituent-level inventory
+
+This pass breaks newly surfaced Cycle 2 items into their underlying constants, fields, event edges, and styling primitives. It does not repeat the long per-function tables in §§0–7 or the two plugin inventories; those remain the detailed record for their established methods.
+
+### Deepened List A — request reader constituents
+
+| Constituent in `workspace_check_runner.mjs: readJsonBody` | Definition and goal | Cycle 3 individual refinement |
+|---|---|---|
+| `bytes` counter | Accumulates received request bytes. Goal: enforce the request ceiling before retaining the body. | Check occurs before `chunks.push`; no body growth after the bound. |
+| `settled` state | Indicates the promise has resolved or rejected. Goal: ensure only one event path determines the result. | Set on both successful parse and rejection; later stream events return immediately. |
+| `chunks` buffer | Holds only accepted body chunks. Goal: parse JSON without unbounded concatenation. | No further chunks are retained after rejection. |
+| `rejectOnce` | Centralizes the one-time failure path. Goal: prevent duplicate `error`/`end` events from changing the response state. | New guard is applied to parse, size, and stream errors. |
+| `data` event | Receives streamed chunks and enforces `MAX_REQUEST_BYTES`. Goal: bound memory during upload, not after parsing. | Oversized requests reject with status 413 without destroying the socket. |
+| `end` event | Concatenates and parses a fully received body. Goal: distinguish valid JSON from malformed input. | Skips if already rejected; marks success settled before resolving. |
+| `error` event | Reports request-stream failures. Goal: prevent unhandled stream errors. | Routes through `rejectOnce` so failures remain single-settlement. |
+| `MAX_REQUEST_BYTES` | Fixed 4 KiB input ceiling. Goal: bound parser input independently from 32 KiB process output and 1 MiB manifest size. | Retained as a separate constant with a regression assertion for the observable 413 response. |
+
+### Deepened List A — status control constituents
+
+| Constituent & location | Definition and goal | Cycle 3 individual refinement |
+|---|---|---|
+| `type="button"` — `index.html#status-plugins` and `#status-cursor` | Prevents either control from submitting a surrounding form if the shell is later embedded. Goal: make action semantics explicit. | Added to both controls. |
+| Stable IDs — `index.html` | Connects controls to the existing UIManager cache and command binding. Goal: avoid changing runtime wiring. | IDs preserved exactly; no duplicate command path introduced. |
+| `aria-label` values — `index.html` | Supplies concise action names independent of changing visible status text. Goal: make controls understandable to assistive technology. | Added “Manage plugins” and “Go to line”; cursor text remains dynamically updated. |
+| `.status-item.clickable` — `style.css` | Provides minimum target size, alignment, pointer cue, and hover appearance. Goal: preserve visual status-bar rhythm. | Reused unchanged for both buttons. |
+| `.statusbar button.status-item` — `style.css` | Neutralizes browser button defaults while inheriting status typography. Goal: preserve the text-control appearance. | Added scoped reset; avoids global button regressions. |
+| `button:focus-visible` — `style.css` | Draws a two-pixel gold-derived focus indicator for keyboard navigation. Goal: visibly expose the focused action. | Existing rule automatically covers the new native buttons; no mouse-only focus ring was added. |
+| `statusPlugins.onclick` — `script.js` | Invokes the plugin manager command. Goal: reuse CommandRegistry behavior. | Existing handler retained and remains keyboard-triggerable through button activation. |
+| `statusCursor.onclick` — `script.js` | Invokes the Go to Line prompt. Goal: reuse command validation and line clamping. | Existing handler retained; keyboard Enter verified to open the prompt. |
+
+### Deepened List B — design tokens and primitives
+
+| Primitive in `style.css: :root` | Definition and goal | Cycle 3 individual refinement |
+|---|---|---|
+| `--bg-0: #060608` | Main editor canvas. Goal: low-glare dark work surface. | Retained; contrast baseline for text and code. |
+| `--bg-1: #0b0b0e` | Chrome and raised surface. Goal: separate shell from editor canvas. | Retained; matches `theme-color`. |
+| `--bg-2: #111116` | Secondary raised surface. Goal: distinguish cards, inputs, and output. | Retained; no additional surface layer needed. |
+| `--bg-3: #181820` | Highest neutral surface. Goal: provide a restrained hierarchy step. | Retained; referenced by existing component states. |
+| `--bg-hover: rgba(255,255,255,.04)` | Subtle neutral hover wash. Goal: reveal row interaction without changing layout. | Retained; no state-color duplication added. |
+| `--border: rgba(255,255,255,.065)` | Default divider. Goal: structure dense editor chrome quietly. | Retained; existing one-pixel dividers remain. |
+| `--border-strong: rgba(255,255,255,.13)` | Emphasized border. Goal: expose controls on hover and raised panels. | Retained; used only for the stronger interaction state. |
+| `--border-gold: rgba(212,175,55,.36)` | Brand-accent border. Goal: mark selected or focused surfaces. | Retained; existing shell/panel accents stay consistent. |
+| `--gold: #d4af37` | Primary brand accent. Goal: identify active controls and key metadata. | Retained; shared by shell, icons, and focus states. |
+| `--gold-bright: #f4d36c` | Hover/active gold. Goal: distinguish interaction from idle accent. | Retained; no permanent high-intensity accent added. |
+| `--gold-dim: #7f671e` | Muted gold for secondary marks/scrollbars. Goal: keep low-priority accent subordinate. | Retained; no high-contrast text role assigned. |
+| `--gold-tint: rgba(212,175,55,.085)` | Gold state wash. Goal: indicate selection without a solid fill. | Retained; used for selected/hover rows. |
+| `--gold-glow: rgba(212,175,55,.18)` | Soft interaction glow. Goal: add restrained depth to active surfaces. | Retained; not generalized into broad decorative shadows. |
+| `--text: #e8e8ed` | Primary text. Goal: readable code-adjacent labels on dark surfaces. | Retained. |
+| `--text-dim: #9797a3` | Secondary text. Goal: distinguish supporting copy from primary labels. | Retained; checked against shell surface. |
+| `--text-muted: #858591` | Small metadata and tertiary labels. Goal: keep low-priority information legible. | Retained; documented contrast is 5.55:1 on `--bg-0`. |
+| `--success: #52c48a` | Positive state. Goal: identify success without relying on copy alone. | Retained; used with textual status. |
+| `--danger: #e06c75` | Error/destructive state. Goal: identify failure and destructive actions. | Retained; existing copy and icon/text labels carry meaning too. |
+| `--focus-ring: rgba(212,175,55,.55)` | Keyboard focus outline. Goal: locate the active control. | Retained and now covers both semantic status buttons. |
+| `--selection: rgba(212,175,55,.25)` | Text selection surface. Goal: theme native selection to the editor identity. | Retained; code text remains visible above it. |
+| `--font-ui` | Inter/system sans fallback stack. Goal: keep labels compact and readable without an external font dependency. | Retained; no font download or network dependency added. |
+| `--font-mono` | JetBrains Mono/Fira Code/Cascadia/SF Mono/Consolas stack. Goal: align code and diagnostic data. | Retained; system fallbacks preserve offline behavior. |
+| `--editor-font-size: 12.5px` | Initial editor type size. Goal: balance code density and legibility. | Retained; runtime settings clamp changes. |
+| `--editor-line-height: 1.55` | Editor line rhythm. Goal: separate code lines without wasting vertical space. | Retained; line-number gutter uses the same value. |
+| `--editor-tab-size: 2` | Default indentation width. Goal: keep starter code compact. | Retained; settings application clamps invalid persisted values. |
+| `--menubar-h: 30px` | Desktop header height. Goal: keep the workbench chrome thin. | Retained; compact media rule remains separately scoped. |
+| `--statusbar-h: 24px` | Footer height. Goal: preserve a stable location/status strip. | Retained; the new controls fit within the existing target height. |
+
+The token pass found no evidence that arbitrary per-token color or spacing changes would improve the established visual system. Each token was checked against its consumers and rendered shell; the measurable Cycle 3 change is the narrowly scoped semantic-control reset and reuse of the existing focus primitive.

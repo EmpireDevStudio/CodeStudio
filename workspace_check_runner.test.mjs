@@ -95,6 +95,14 @@ test('runner pairs by exact local origin and package fingerprint, then returns r
   });
   assert.equal(wrongToken.status, 401);
 
+  const oversized = await fetch(`${baseUrl}/api/check`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ payload: 'x'.repeat(5000) })
+  });
+  assert.equal(oversized.status, 413);
+  assert.deepEqual(await oversized.json(), { error: 'Request body is too large.' });
+
   const injection = await fetch(`${baseUrl}/api/check`, {
     method: 'POST',
     headers: { ...headers, 'Content-Type': 'application/json' },

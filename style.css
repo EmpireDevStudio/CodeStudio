@@ -1087,6 +1087,13 @@ kbd {
   display: inline-flex;
   align-items: center;
 }
+.statusbar button.status-item {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
 .status-item.clickable:hover {
   color: var(--gold-bright);
   background: var(--gold-tint); /* soft hover pill */

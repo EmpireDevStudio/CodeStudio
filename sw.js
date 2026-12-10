@@ -16,7 +16,7 @@
  *              Cross-origin and non-GET requests always go to the network.
  */
 
-const CACHE_NAME = 'aurelia-editor-v14';
+const CACHE_NAME = 'aurelia-editor-v15';
 
 const APP_SHELL = [
   './',

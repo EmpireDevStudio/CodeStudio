@@ -71,24 +71,33 @@ const safeEqual = (left, right) => {
 
 const readJsonBody = (req) => new Promise((resolve, reject) => {
   let bytes = 0;
+  let settled = false;
   const chunks = [];
+  const rejectOnce = (error) => {
+    if (settled) return;
+    settled = true;
+    reject(error);
+  };
   req.on('data', (chunk) => {
+    if (settled) return;
     bytes += chunk.length;
     if (bytes > MAX_REQUEST_BYTES) {
-      reject(Object.assign(new Error('Request body is too large.'), { status: 413 }));
-      req.destroy();
+      rejectOnce(Object.assign(new Error('Request body is too large.'), { status: 413 }));
       return;
     }
     chunks.push(chunk);
   });
   req.on('end', () => {
+    if (settled) return;
     try {
-      resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      settled = true;
+      resolve(body);
     } catch {
-      reject(Object.assign(new Error('Request body must be valid JSON.'), { status: 400 }));
+      rejectOnce(Object.assign(new Error('Request body must be valid JSON.'), { status: 400 }));
     }
   });
-  req.on('error', reject);
+  req.on('error', rejectOnce);
 });
 
 const killProcessTree = (child) => {
