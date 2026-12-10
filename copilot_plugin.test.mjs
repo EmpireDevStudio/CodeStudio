@@ -15,7 +15,9 @@ const {
   clampCopilotInteger,
   createCopilotWritePathGuard,
   getFailedTaskDependencies,
+  getRecoverableTaskIndexes,
   getReadyTaskIndexes,
+  getUnblockedTaskIndexes,
   inspectTaskGraph,
   normalizeCopilotPath
 } = await import(pathToFileURL(modulePath).href);
@@ -74,4 +76,29 @@ test('ready tasks require successful prerequisites and failed prerequisites stay
   ];
   assert.deepEqual(getReadyTaskIndexes(tasks), [3]);
   assert.deepEqual(getFailedTaskDependencies(tasks[4], tasks), ['failed', 'blocked']);
+});
+
+test('failed tasks are recoverable only while retry budget remains and they were not cancelled', () => {
+  const tasks = [
+    { id: 'retry', status: 'failed', attempts: 2 },
+    { id: 'exhausted', status: 'failed', attempts: 4 },
+    { id: 'cancelled', status: 'failed', attempts: 1, cancelled: true },
+    { id: 'blocked', status: 'blocked', attempts: 1 },
+    { id: 'done', status: 'done', attempts: 1 }
+  ];
+  assert.deepEqual(getRecoverableTaskIndexes(tasks), [0]);
+  assert.deepEqual(getRecoverableTaskIndexes(tasks, 2), []);
+});
+
+test('blocked tasks reopen only after every unique dependency is done', () => {
+  const tasks = [
+    { id: 'finished', status: 'done' },
+    { id: 'still-running', status: 'running' },
+    { id: 'ready-again', status: 'blocked', dependsOn: ['finished'] },
+    { id: 'still-blocked', status: 'blocked', dependsOn: ['finished', 'still-running'] },
+    { id: 'unknown-dependency', status: 'blocked', dependsOn: ['missing'] },
+    { id: 'no-dependencies', status: 'blocked', dependsOn: [] },
+    { id: 'cancelled', status: 'blocked', cancelled: true, dependsOn: ['finished'] }
+  ];
+  assert.deepEqual(getUnblockedTaskIndexes(tasks), [2]);
 });

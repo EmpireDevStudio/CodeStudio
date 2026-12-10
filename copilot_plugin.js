@@ -149,6 +149,33 @@ export const getFailedTaskDependencies = (task, tasks = []) => {
   );
 };
 
+export const TASK_MAX_ATTEMPTS = 4;
+
+export const getRecoverableTaskIndexes = (tasks = [], maxAttempts = TASK_MAX_ATTEMPTS) => {
+  const list = Array.isArray(tasks) ? tasks : [];
+  const limit = clampCopilotInteger(maxAttempts, 1, 20, TASK_MAX_ATTEMPTS);
+  return list
+    .map((task, index) => {
+      const attempts = clampCopilotInteger(task?.attempts, 0, 1000000, 0);
+      return task?.status === 'failed' && !task.cancelled && attempts < limit ? index : -1;
+    })
+    .filter((index) => index >= 0);
+};
+
+export const getUnblockedTaskIndexes = (tasks = []) => {
+  const list = Array.isArray(tasks) ? tasks : [];
+  return list
+    .map((task, index) => {
+      const dependencies = Array.isArray(task?.dependsOn) ? task.dependsOn.map(String) : [];
+      if (task?.status !== 'blocked' || task.cancelled || !dependencies.length) return -1;
+      return dependencies.every((id) => {
+        const matches = list.filter((candidate) => String(candidate?.id ?? '') === id);
+        return matches.length === 1 && matches[0].status === 'done';
+      }) ? index : -1;
+    })
+    .filter((index) => index >= 0);
+};
+
 export default {
   id: 'aurelia-copilot',
   name: 'Aurelia Copilot & Debugger',
@@ -3264,7 +3291,7 @@ ${noticeDigest}
     const TASK_TRANSITIONS = {
       pending: ['running', 'blocked'],
       running: ['verifying', 'failed', 'blocked'],
-      verifying: ['done', 'failed', 'running'],
+      verifying: ['done', 'failed', 'running', 'blocked'],
       done: [],
       failed: ['pending'],
       blocked: ['pending']
@@ -3290,7 +3317,9 @@ ${noticeDigest}
         return false;
       }
       task.status = nextStatus;
-      if (note) task.note = String(note).slice(0, 300);
+      if (note || nextStatus === 'done') task.note = String(note).slice(0, 500);
+      if (nextStatus === 'pending') task.cancelled = false;
+      task.updatedAt = Date.now();
       return true;
     };
 
@@ -3303,7 +3332,10 @@ ${noticeDigest}
       instructions: String(instructions || title || ''),
       acceptanceCriteria: String(acceptanceCriteria || ''),
       status: 'pending',
-      tier: String(tier || '')
+      tier: String(tier || ''),
+      attempts: 0,
+      failureHistory: [],
+      cancelled: false
     });
 
     /* Deterministic post-task verification: syntax-check every target file in
@@ -4001,7 +4033,7 @@ ${noticeDigest}
         msg.changes.push(c);
       }
       renderChangesDock();
-      return { reply: finalReply, model: coderModel };
+      return { reply: finalReply, model: coderModel, changes: localChanges };
     };
 
     const runBoardOfExperts = async (goal, repoMap, context, rules, msg, approach = PROJECT_APPROACHES['vscode-copilot']) => {
@@ -4167,10 +4199,15 @@ DETAILS: Build complete HTML5 shell linking styles/main.css and src/main.js with
         roleLabel: 'PM Oversight',
         sysPrompt: `You are the Board of Project Managers overseeing ongoing build progress.
 Inspect the LIVE REPO MAP against the Goal, Blueprint, and Task History.
-- If EVERYTHING required by the user goal is genuinely built, wired, and complete, output ONLY: BOARD_STATUS: COMPLETE
+- Treat every task status other than "done" as incomplete; never report BOARD_STATUS: COMPLETE while any task is pending, running, failed, or blocked.
+- For failed tasks, diagnose the recorded attempt errors and identify a targeted correction; do not merely restate the original task.
+- If EVERYTHING required by the user goal is genuinely built, wired, and complete and every task is done, output ONLY: BOARD_STATUS: COMPLETE
 - If ANY modules, files, or failed tasks still need work, output new 1-file <<<AURELIA_TASK>>> blocks for them!
 ${approach?.oversightProtocol || ''}`,
-        userPrompt: `GOAL:\n${goal}\n\n${blueprint ? `BLUEPRINT:\n${blueprint.slice(0, 2000)}\n\n` : ''}TASK HISTORY:\n${tasks.map((t) => `${t.id} [${t.status}] ${t.title} (${t.files.join(',')})`).join('\n')}\n\nLIVE REPO MAP:\n${repoMap}`,
+        userPrompt: `GOAL:\n${goal}\n\n${blueprint ? `BLUEPRINT:\n${blueprint.slice(0, 2000)}\n\n` : ''}TASK HISTORY:\n${tasks.map((t) => {
+          const failures = (t.failureHistory || []).map((reason, index) => `attempt ${index + 1}: ${reason}`).join(' | ');
+          return `${t.id} [${t.status}; ${t.attempts || 0}/${TASK_MAX_ATTEMPTS} attempts] ${t.title} (${(t.files || []).join(',')})${t.note ? ` — ${t.note}` : ''}${failures ? `; failures: ${failures}` : ''}`;
+        }).join('\n')}\n\nLIVE REPO MAP:\n${repoMap}`,
         maxTokens: 2400
       });
 
@@ -4913,7 +4950,14 @@ You can:
           let blueprint = opts.presetBlueprint || '';
           let tasks;
           if (opts.presetTasks?.length) {
-            tasks = opts.presetTasks.map((t) => ({ ...t, status: 'pending' }));
+            tasks = opts.presetTasks.map((t) => ({
+              ...t,
+              status: 'pending',
+              attempts: 0,
+              failureHistory: [],
+              cancelled: false,
+              note: ''
+            }));
           } else {
             const board = await runBoardOfExperts(goal, repoMap, context, rules, msg, approach);
             blueprint = board.blueprint;
@@ -4928,8 +4972,36 @@ You can:
           const concurrencyLimit = Math.max(1, Math.min(4, pods.length || 1));
           let podIdx = 0;
           const summaries = [];
+          const setTaskSummary = (task, detail) => {
+            const line = `- **${task.id}** ${task.title} ${detail}`;
+            const existing = summaries.findIndex((entry) => entry.startsWith(`- **${task.id}** `));
+            if (existing < 0) summaries.push(line);
+            else summaries[existing] = line;
+          };
+          const reopenRecoverableTasks = (round) => {
+            let reopened = 0;
+            for (const index of getRecoverableTaskIndexes(tasks)) {
+              const task = tasks[index];
+              const evidence = (task.failureHistory || []).slice(-2).join(' | ');
+              if (transitionTask(task, 'pending', `PM recovery round ${round}: diagnose and repair prior failure(s). ${evidence}`)) {
+                reopened++;
+              }
+            }
+            for (const index of getUnblockedTaskIndexes(tasks)) {
+              const task = tasks[index];
+              if (transitionTask(task, 'pending', `Dependencies are now verified; resuming ${task.title}.`)) reopened++;
+            }
+            return reopened;
+          };
 
           const executeTaskQueue = async () => {
+            for (const task of tasks) {
+              task.attempts = clampCopilotInteger(task.attempts, 0, TASK_MAX_ATTEMPTS, 0);
+              task.failureHistory = Array.isArray(task.failureHistory)
+                ? task.failureHistory.map((reason) => String(reason).slice(0, 700)).slice(-TASK_MAX_ATTEMPTS)
+                : [];
+              task.cancelled = Boolean(task.cancelled);
+            }
             const graphIssues = inspectTaskGraph(tasks);
             const issuesByIndex = new Map();
             for (const issue of graphIssues) {
@@ -4939,7 +5011,7 @@ You can:
             tasks.forEach((task, index) => {
               const reasons = issuesByIndex.get(index);
               if (task.status === 'pending' && reasons?.length && transitionTask(task, 'blocked', reasons.join(' '))) {
-                summaries.push(`- **${task.title}** (blocked): ${reasons.join(' ')}`);
+                setTaskSummary(task, `(blocked): ${reasons.join(' ')}`);
               }
             });
             if (graphIssues.length) renderMessages();
@@ -4953,7 +5025,7 @@ You can:
                 if (x.status !== 'pending') continue;
                 const badDeps = getFailedTaskDependencies(x, tasks);
                 if (badDeps.length && transitionTask(x, 'blocked', `dependency ${badDeps.join(', ')} failed or was blocked`)) {
-                  summaries.push(`- **${x.title}** (blocked): dependency ${badDeps.join(', ')} failed`);
+                  setTaskSummary(x, `(blocked): dependency ${badDeps.join(', ')} failed`);
                   renderMessages();
                 }
               }
@@ -4973,7 +5045,7 @@ You can:
                 const stranded = tasks.filter((t) => t.status === 'pending');
                 for (const task of stranded) {
                   if (transitionTask(task, 'blocked', 'No runnable dependency path remains.')) {
-                    summaries.push(`- **${task.title}** (blocked): no runnable dependency path remains`);
+                    setTaskSummary(task, '(blocked): no runnable dependency path remains');
                   }
                 }
                 if (stranded.length) renderMessages();
@@ -4983,6 +5055,12 @@ You can:
 
               const availableSlots = Math.max(0, concurrencyLimit - activePromises.size);
               for (const task of launchable.slice(0, availableSlots)) {
+                if (task.attempts >= TASK_MAX_ATTEMPTS) {
+                  if (transitionTask(task, 'failed', `Retry limit reached (${TASK_MAX_ATTEMPTS} attempts).`)) {
+                    setTaskSummary(task, `(failed after ${task.attempts} attempts): retry limit reached`);
+                  }
+                  continue;
+                }
                 const pod = pods.length ? pods[podIdx++ % pods.length] : null;
                 if (!transitionTask(task, 'running')) continue;
                 const runN = tasks.filter((x) => x.status === 'running').length;
@@ -4996,8 +5074,13 @@ You can:
 
                 const p = withFileLocks(task.files, async () => {
                   const excludeModelIds = [];
-                  let lastTaskErr = null;
-                  for (let attempt = 1; attempt <= 2; attempt++) {
+                  for (let passAttempt = 1; passAttempt <= 2 && task.attempts < TASK_MAX_ATTEMPTS; passAttempt++) {
+                    const attemptNumber = ++task.attempts;
+                    const recoveryContext = task.failureHistory.length
+                      ? `\nRECOVERY DIAGNOSIS — attempt ${attemptNumber}/${TASK_MAX_ATTEMPTS}:\nPrevious failure evidence:\n${task.failureHistory.map((reason, index) => `- Attempt ${index + 1}: ${reason}`).join('\n')}\nDiagnose the cause from this evidence, inspect the current workspace state, and make a targeted correction. Do not repeat a failed approach without addressing its cause. Re-check the task acceptance criteria before finishing.\n`
+                      : '';
+                    task.note = `Attempt ${attemptNumber}/${TASK_MAX_ATTEMPTS} in progress.`;
+                    renderMessages();
                     try {
                       const liveMap = await buildRepoMap(sharedWritten);
                       const depCtxRes = await gatherTaskDependencyContext(task, tasks, sharedWritten);
@@ -5013,7 +5096,7 @@ You can:
                           const mc = micros[mi];
                           const isWriteStep = mc.phase !== 'research';
                           const stepRes = await runSingleTaskLoop({
-                            taskPrompt: `[${task.phase.toUpperCase()} -> MICRO ${mi + 1}/${micros.length} (${mc.phase.toUpperCase()})] ${task.title}\nREASONING: ${mc.reasoning}\nACTION: ${mc.action}\nTarget file(s): ${task.files.join(', ') || 'create/edit appropriate files'}${microNotes.length ? `\nPREVIOUS MICRO-STEPS:\n${microNotes.join('\n')}` : ''}`,
+                            taskPrompt: `[${task.phase.toUpperCase()} -> MICRO ${mi + 1}/${micros.length} (${mc.phase.toUpperCase()})] ${task.title}\nREASONING: ${mc.reasoning}\nACTION: ${mc.action}\nTarget file(s): ${task.files.join(', ') || 'create/edit appropriate files'}${recoveryContext}${microNotes.length ? `\nPREVIOUS MICRO-STEPS:\n${microNotes.join('\n')}` : ''}`,
                             taskTitle: `${task.title} (${mc.phase})`,
                             targetFiles: task.files,
                             strictTargetFiles: Boolean(task.files?.length),
@@ -5031,7 +5114,7 @@ You can:
                             context,
                             historyText,
                             images: attachedImgs,
-                            preferredService: attempt === 1 ? pod?.serviceId || null : null,
+                            preferredService: attemptNumber === 1 ? pod?.serviceId || null : null,
                             excludeModelIds,
                             msg,
                             snap,
@@ -5049,7 +5132,7 @@ You can:
                         }
                       } else {
                         res = await runSingleTaskLoop({
-                          taskPrompt: `[${task.phase.toUpperCase()}] ${task.title}\nTarget file(s): ${task.files.join(', ') || 'create/edit appropriate files'}\nInstructions: ${task.instructions}${task.acceptanceCriteria ? `\nACCEPTANCE CRITERIA (must satisfy before finishing): ${task.acceptanceCriteria}` : ''}`,
+                          taskPrompt: `[${task.phase.toUpperCase()}] ${task.title}\nTarget file(s): ${task.files.join(', ') || 'create/edit appropriate files'}\nInstructions: ${task.instructions}${task.acceptanceCriteria ? `\nACCEPTANCE CRITERIA (must satisfy before finishing): ${task.acceptanceCriteria}` : ''}${recoveryContext}`,
                           taskTitle: task.title,
                           targetFiles: task.files,
                           strictTargetFiles: Boolean(task.files?.length),
@@ -5066,37 +5149,49 @@ You can:
                           context,
                           historyText,
                           images: attachedImgs,
-                          preferredService: attempt === 1 ? pod?.serviceId || null : null,
+                          preferredService: attemptNumber === 1 ? pod?.serviceId || null : null,
                           excludeModelIds,
                           msg,
                           snap,
                           autoKeepTurn
                         });
                       }
+                      if (state.abortController.signal.aborted) throw new Error('Task interrupted because the user stopped the run.');
                       if (transitionTask(task, 'verifying')) renderMessages();
                       const verifyErrs = await verifyTaskFiles(task, sharedWritten);
                       if (verifyErrs.length) {
-                        if (attempt < 2) {
-                          transitionTask(task, 'running', verifyErrs.slice(0, 2).join('; '));
-                          throw new Error(`Verification failed: ${verifyErrs.slice(0, 2).join('; ')}`);
-                        }
-                        task.status = 'failed';
-                        task.note = verifyErrs.slice(0, 2).join('; ');
-                        summaries.push(`- **${task.title}** (verify failed): ${verifyErrs.slice(0, 2).join('; ')}`);
-                      } else {
-                        task.status = 'done';
-                        summaries.push(`- **${task.title}**: ${res?.reply || 'Completed'}`);
+                        throw new Error(`Verification failed: ${verifyErrs.slice(0, 3).join('; ')}`);
                       }
-                      lastTaskErr = null;
+                      if (state.abortController.signal.aborted) throw new Error('Task interrupted because the user stopped the run.');
+                      if (!transitionTask(task, 'done')) throw new Error(`Could not mark task ${task.id} complete after verification.`);
+                      setTaskSummary(task, `(${task.attempts} attempt(s)): ${res?.reply || 'Verified and completed'}`);
                       break;
                     } catch (err) {
-                      lastTaskErr = err;
-                      if (err.name === 'AbortError') break;
+                      const reason = redactSecrets(String(err?.message || err || 'Unknown task failure')).slice(0, 700);
+                      task.failureHistory.push(reason);
+                      task.failureHistory = task.failureHistory.slice(-TASK_MAX_ATTEMPTS);
+                      if (state.abortController.signal.aborted) {
+                        task.cancelled = true;
+                        const note = `Stopped by user; not retried. Last state: ${reason}`;
+                        if (['running', 'verifying'].includes(task.status)) transitionTask(task, 'blocked', note);
+                        setTaskSummary(task, `(stopped): ${note}`);
+                        break;
+                      }
+                      const canRetryInPass = passAttempt < 2 && task.attempts < TASK_MAX_ATTEMPTS;
+                      const note = `Attempt ${attemptNumber}/${TASK_MAX_ATTEMPTS} failed: ${reason}`;
+                      if (canRetryInPass) {
+                        if (task.status === 'verifying') transitionTask(task, 'running', note);
+                        else {
+                          task.note = note.slice(0, 500);
+                          task.updatedAt = Date.now();
+                        }
+                        renderMessages();
+                        continue;
+                      }
+                      if (['running', 'verifying'].includes(task.status)) transitionTask(task, 'failed', note);
+                      setTaskSummary(task, `(failed after ${task.attempts}/${TASK_MAX_ATTEMPTS} attempts): ${reason}`);
+                      break;
                     }
-                  }
-                  if (lastTaskErr) {
-                    task.status = 'failed';
-                    summaries.push(`- **${task.title}** (error): ${lastTaskErr.message}`);
                   }
                   renderMessages();
                 });
@@ -5107,6 +5202,7 @@ You can:
 
               if (activePromises.size) await Promise.race(activePromises);
             }
+            if (activePromises.size) await Promise.all(activePromises);
           };
 
           await executeTaskQueue();
@@ -5117,10 +5213,31 @@ You can:
             updateUiBars();
             renderMessages();
 
-            const followUps = await runPmOversightReview(goal, tasks, blueprint, sharedWritten, approach);
-            if (!followUps.length) break;
-            msg.refs.push(`PM & Wiring Audit added ${followUps.length} task(s) (round ${round})`);
-            tasks.push(...followUps);
+            let followUps = [];
+            try {
+              followUps = await runPmOversightReview(goal, tasks, blueprint, sharedWritten, approach);
+            } catch (err) {
+              const reason = redactSecrets(String(err?.message || err || 'Unknown PM review error')).slice(0, 500);
+              msg.refs.push(`PM & Wiring Audit unavailable (round ${round}): ${reason}`);
+            }
+            const recovered = reopenRecoverableTasks(round);
+            const followUpKey = (task) =>
+              `${String(task.phase || '').toLowerCase()}|${String(task.title || '').trim().toLowerCase()}|${(task.files || []).map(String).sort().join(',')}`;
+            const outstandingKeys = new Set(
+              tasks.filter((task) => task.status !== 'done').map(followUpKey)
+            );
+            const novelFollowUps = followUps.filter((task) => {
+              const key = followUpKey(task);
+              if (outstandingKeys.has(key)) return false;
+              outstandingKeys.add(key);
+              return true;
+            });
+            if (!novelFollowUps.length && !recovered) break;
+            if (novelFollowUps.length) {
+              msg.refs.push(`PM & Wiring Audit added ${novelFollowUps.length} new task(s) (round ${round})`);
+              tasks.push(...novelFollowUps);
+            }
+            if (recovered) msg.refs.push(`PM recovery reopened ${recovered} failed/dependency-blocked task(s) (round ${round})`);
             renderMessages();
             await executeTaskQueue();
           }
@@ -5161,9 +5278,19 @@ You can:
           }
 
           const doneCount = tasks.filter((t) => t.status === 'done').length;
+          const incomplete = tasks.filter((task) => task.status !== 'done');
+          const outcome = incomplete.length
+            ? `**${state.abortController.signal.aborted ? 'Stopped' : 'Incomplete'}:** ${doneCount}/${tasks.length} tasks verified complete; ${incomplete.length} remain unfinished.`
+            : `**Completed and verified all ${tasks.length} tasks**.`;
+          const incompleteDetails = incomplete.length
+            ? `\n\nRemaining task details:\n${incomplete.map((task) => {
+                const reason = task.note || (task.status === 'pending' ? 'Not started before the run ended.' : 'Requires manual review.');
+                return `- **${task.id} ${task.title}** [${task.status}${task.attempts ? `, ${task.attempts}/${TASK_MAX_ATTEMPTS} attempts` : ''}]: ${reason}`;
+              }).join('\n')}`
+            : '';
           msg.text =
-            `Completed **${doneCount}/${tasks.length}** tasks (**${msg.changes.length}** file change(s)${autoKeepTurn ? ', auto-kept' : ''}).\n\n` +
-            summaries.join('\n');
+            `${outcome} (**${msg.changes.length}** file change(s)${autoKeepTurn ? ', auto-kept' : ''}).` +
+            `${summaries.length ? `\n\n${summaries.join('\n')}` : ''}${incompleteDetails}`;
         }
 
         if (msg.changes.length) addToWorkingSet(msg.changes.map((c) => c.path));
@@ -6150,7 +6277,11 @@ You can:
                   : t.status === 'blocked'
                   ? 'cp-task-block'
                   : '';
-              return `<div class="${cls}">${icon} [${esc(t.phase)}] ${esc(t.title)}</div>`;
+              const attemptLabel = t.attempts ? ` · ${esc(t.attempts)}/${TASK_MAX_ATTEMPTS} attempts` : '';
+              const taskNote = t.note
+                ? `<div style="opacity:.72;font-size:10px;margin:2px 0 5px 18px;white-space:pre-wrap;overflow-wrap:anywhere;">${esc(t.note)}</div>`
+                : '';
+              return `<div class="${cls}">${icon} [${esc(t.phase)}] ${esc(t.title)}${attemptLabel}</div>${taskNote}`;
             })
             .join('');
 
@@ -6567,15 +6698,16 @@ You can:
           <div class="dbg-split">
             <div class="dbg-table-wrap">
               <table class="dbg-table">
-                <thead><tr><th>ID</th><th>Phase</th><th>Status</th><th>Task</th><th>Target Files</th></tr></thead>
+                <thead><tr><th>ID</th><th>Phase</th><th>Status</th><th>Attempts / Last reason</th><th>Task</th><th>Target Files</th></tr></thead>
                 <tbody>
                   ${
                     tasks.length
                       ? tasks.map((t) => {
                           const cls = t.status === 'done' ? 'dbg-ok' : t.status === 'running' ? 'dbg-warn' : t.status === 'failed' ? 'dbg-err' : 'dbg-muted';
-                          return `<tr><td>${esc(t.id)}</td><td>${esc(t.phase)}</td><td><span class="dbg-pill ${cls}">${esc(t.status.toUpperCase())}</span></td><td>${esc(t.title)}</td><td>${esc((t.files || []).join(', '))}</td></tr>`;
+                          const attempts = `${esc(t.attempts || 0)}/${TASK_MAX_ATTEMPTS}`;
+                          return `<tr><td>${esc(t.id)}</td><td>${esc(t.phase)}</td><td><span class="dbg-pill ${cls}">${esc(t.status.toUpperCase())}</span></td><td>${attempts}${t.note ? `<div style="font-size:10px;opacity:.75;white-space:pre-wrap;">${esc(t.note)}</div>` : ''}</td><td>${esc(t.title)}</td><td>${esc((t.files || []).join(', '))}</td></tr>`;
                         }).join('')
-                      : `<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:18px;">No Board tasks in latest turn.</td></tr>`
+                      : `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:18px;">No Board tasks in latest turn.</td></tr>`
                   }
                 </tbody>
               </table>
