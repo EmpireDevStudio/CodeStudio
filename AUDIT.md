@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-09 · **Scope:** Phase 0 (discovery) → Phase 1 (installable desktop PWA + permissions + icons) → Phases 2–3 (two surgical 1% passes over every script module) → Phase 4 (1% visual polish over every visual aspect) → Phase 5 (verification).
 
-**Constraint compliance:** No frameworks, no dependencies, no architecture changes. One `script.js` ES module (as before), one stylesheet, one HTML file, one service worker. The app grew only in capability: 3,376 → 3,904 lines of script (~15% of which is the new desktop-PWA lifecycle and documentation comments), and 21 icon files. Nothing was rewritten; every change is small, deliberate, and individually listed below.
+**Constraint compliance:** No frameworks, no dependencies, no architecture changes. One `script.js` ES module (as before), one stylesheet, one HTML file, one service worker. The app grew only in capability: 3,376 → 3,968 lines of script (~18% of which is the new desktop-PWA lifecycle and documentation comments), and 21 icon files. Nothing was rewritten; every change is small, deliberate, and individually listed below.
 
 ---
 
@@ -54,9 +54,9 @@ Wired via: `<link rel="icon" type="image/svg+xml">` + `<link rel="icon" sizes="4
 - Fixed: `theme_color` `#d4af37` → `#0b0b0e` (matches the menubar — the installed window title bar now blends seamlessly with the app chrome; the `<meta name="theme-color">` and a new `<meta name="color-scheme">` were aligned to match).
 - Icons: 11 `any` + 3 `maskable` entries with accurate `sizes`/`type`/`purpose` (the combined `any maskable` entry removed).
 
-### 2.3 Service worker (`sw.js`, v5)
+### 2.3 Service worker (`sw.js`, cache v6)
 
-- **Pre-cache:** the complete app shell (26 entries incl. all icons + `plugins.json`) on `install` — activation only after the whole new shell is cached (atomic, never half-updated).
+- **Pre-cache:** the complete app shell (25 entries, including the installed app and shortcut icons) on `install` — activation only after the whole new shell is cached (atomic, never half-updated).
 - **Controlled updates:** no auto-`skipWaiting`. A waiting update surfaces as a gold "Reload" toast (12 s); clicking posts `SKIP_WAITING`; `controllerchange` reloads the page exactly once and only when a controller existed before (first install never reloads). If the toast is ignored, the waiting worker still activates on the next app start — nobody is ever stuck on stale assets.
 - **Fetch policy (same-origin GET only):** navigations cache-first with silent background refresh; static assets cache-first; **explicit `no-store`/`no-cache` requests (plugin discovery) and query-string URLs (cache-busted plugin imports) bypass the cache entirely** — closing the unbounded-cache-growth hole; non-GET and cross-origin untouched.
 - Old caches pruned on `activate`; `clients.claim()`.
@@ -77,7 +77,7 @@ Wired via: `<link rel="icon" type="image/svg+xml">` + `<link rel="icon" sizes="4
 - `node --check` clean on `script.js` / `sw.js`; `manifest.json` parses; **all 25 asset references across HTML/manifest/SW exist on disk** (script-checked).
 - Headless Chromium: SW registered & active; manifest fetches and parses (14 icons, standalone); zero console errors, zero page errors.
 - **Offline reload works** — after `set_offline(true)` + reload, the app shell, tree, tabs and editor render from cache.
-- Fixed during the gate: `plugins.json` 404 (shipped an empty `[]` discovery file) and an SW runtime-cache rule that would have frozen it (§2.3).
+- The original PWA gate shipped an empty `plugins.json` discovery file to remove a 404; the current workspace does not include that optional file. Plugin discovery handles its absence, and `no-store` keeps it out of the service-worker cache.
 - Every precached URL returns 200 from a local server (verified via served headless run).
 
 ---
@@ -256,7 +256,7 @@ Legend: **P1** = Pass #1 improvement, **P2** = Pass #2 improvement (distinct fro
 | 7 | `unload` | `plugin:unloaded` emitted after state is consistent | [verified] dispose-order (reverse) |
 | 8 | `setEnabled` | Reverts persisted state when re-activation fails | [verified] |
 | 9 | `#upsertRegistry` | [verified] | Warns when the registry fails to persist |
-| 10 | `#disposeAll` | [verified] | [verified] |
+| 10 | `#disposeAll` | [verified] | Awaits async cleanup callbacks in reverse order and isolates rejected cleanups |
 | 11 | `#updateStatusCount` | [verified] | [verified] |
 | 12 | `openManagerModal` | Remove now requires a confirmation | [verified] escaped rendering |
 | 13 | `getPluginGuideText` | Documents the complete editor API (`replaceRange`, `setSelection`, `getViewportLines`) | [verified] |
@@ -351,6 +351,78 @@ Legend: **P1** = Pass #1 improvement, **P2** = Pass #2 improvement (distinct fro
 
 **Visual QA:** all states re-screenshotted (editor, File menu, palette, modal, find bar, toast) and reviewed — layout intact, gold accents consistent, no clipping/overlap; the one genuine defect found (clipped explorer title, #11) was fixed and re-measured.
 
+### Expanded main-app visual inventory & 1% pass — 2026-12-10
+
+The second pass inspected the rendered editor at 1024px and 375px, then expanded the inventory beyond the prior 34-item polish list. The system remains the existing near-black/gold editor; no visual redesign or new dependency was introduced.
+
+Because the service worker caches styles cache-first, the shell cache version was advanced to v12 and precache requests now bypass the browser HTTP cache so installed/offline clients receive the visual update as one controlled release.
+
+| Visual element | Role and observed state | Individual 1% refinement |
+|---|---|---|
+| Global surfaces and color tokens | Window, workbench, panes, hover/active surfaces, borders, gold, success, and error states | Raised muted text from `#6b6b7a` (3.87:1 on `#060608`) to `#858591` (5.55:1); kept existing semantic colors and dark/gold hierarchy |
+| Typography and measurements | UI sans, code monospace, paths, line numbers, counts, status values | Preserved type stacks and tabular digits; stronger muted contrast improves the smallest supporting labels |
+| Brand marks and vector controls | Menu-bar Aurelia mark, empty-state monogram, file actions, preview/search/install icons | Rounded shared inline-SVG caps and joins for a more consistent stroke finish |
+| App/PWA artwork | SVG/ICO favicons, size-tuned PNG icons, maskable icons, Apple touch icon, three shortcut graphics | Inspected the whole icon family; retained the existing matched, size-optimized artwork rather than regenerate raster variants without its original asset-generation workflow |
+| Menubar and workspace controls | Brand, seven menus, plugin slot, workspace pill, install and palette actions | Raised menu/control height to 24px; on narrow viewports the workspace label and shortcut caption yield space while the palette remains available |
+| Dropdown and tree context menus | File/Edit/View/Go/Settings/Plugins/Help actions, shortcuts, separators, contextual actions | Added a bounded scroll area for tall menus and a 28px minimum row height |
+| Explorer toolbar | New file/folder, open, export, refresh, collapse actions | Gave icon actions a stable 24px height; at mobile widths the title gets its own row and the action strip remains scrollable |
+| Workspace tree | Folder disclosure, extension-color dots, active/hover states, row actions | Raised rows to 24px and reveal row actions on keyboard focus as well as pointer hover |
+| Pane splitters | Left/right/bottom resize affordances and active drag state | Expanded invisible pointer hit areas while leaving the hairline visual treatment intact |
+| Editor tabs and toolbar | Active/inactive file, close button, unsaved marker, preview and plugin actions | Raised strip height and close target; softened the dirty pulse; narrow toolbars scroll horizontally without wrapping labels and the header matches the scroll area |
+| Breadcrumbs and editor canvas | File path, line-number gutter, code textarea, selection, caret, wrap and scrollbars | Preserved the code-first treatment; widened scrollbars slightly and retained the stable editor scrollbar gutter |
+| Welcome/empty state | Monogram, title, descriptive line, new/open actions, shortcut keycaps | Kept the content and gold mark; rounded the vector stroke finish and inherited the improved control targets |
+| Live preview | Preview path/badge, refresh/pop-out/code actions, iframe seam, Markdown renderer | Raised the action bar to comfortably fit its controls; tightened path sizing on mobile |
+| Find and replace | Find/replace inputs, case toggle, match count, previous/next/close, one/all | Inputs and toggles now meet the shared minimum height; the floating bar uses available width on small screens |
+| Bottom output/search panel | Console rows, timestamps, search input/count/results, panel tabs and close action | Raised bottom-tab targets and capped the panel to viewport height on mobile |
+| Plugin host surfaces | Sidebar, editor overlay, right-pane tabs, host resizer, injected plugin UI | Preserved plugin-owned content; added a shared host overlay rule for narrow screens (Copilot retains its own tuned overlay) |
+| Status bar | VFS/workspace, plugin state, cursor, indent, language, encoding, plugin slots | Increased bar/control height; hides secondary indent/encoding values on small screens to keep cursor and language visible |
+| Buttons, fields, and setting controls | Primary/ghost/danger actions, inputs, checkboxes, settings rows | Standardized a 24px minimum control height, replaced broad `transition: all` with explicit properties, and added a restrained hover response for small gold buttons |
+| Palette, modal, settings, and plugin cards | Search/results, dialog header/body/footer, preferences, plugin cards and guide | Added a 32px palette-result row and mobile-safe dialog sizing/scroll limits; existing focus trap and dark/gold treatment remain |
+| Toasts and update notifications | Info/error/success edge, copy/action chip, stacked notices | Raised action target height; constrained notices to the mobile viewport and kept them clear of the status bar |
+| Motion and reduced-motion behavior | Menu/modal/toast entrances, resizer easing, dirty marker, reduced-motion override | Reduced the continuous dirty marker’s intensity and duration; kept short entrance feedback and the existing reduced-motion override |
+| Responsive and installed-window composition | Desktop split panes, mobile workbench, standalone/WCO title area and safe insets | Added a 640px layout rule for compact chrome, plugin-pane overlay, bounded palette/dialogs, status prioritization, and mobile-safe notices; standalone safe-area rules remain unchanged |
+
+**Rendered checks before refinement:** at 375px, the menubar’s right controls extended beyond the viewport and status content wrapped; at 320px, the horizontal menu scroller increased the header height and status labels crowded each other. The Copilot pane already had a plugin-specific overlay, so the shared host rule covers other plugin panes. Muted text measured 3.87:1 on the editor canvas. These findings drove the narrow layout, status, pane, and contrast refinements above.
+
+### Supplementary visual inventory & 1% pass — 2026-12-10
+
+A third cross-check compared the broad inventory with the static shell, dynamic UI templates, and live preview states. It separates sub-elements that were previously grouped together and records a small refinement for each. Existing dark/gold styling, controls, and content remain intact. The CSS refinement is included in service-worker cache `aurelia-editor-v14` so installed clients can receive it.
+
+| Visual sub-element | Role and state | Individual 1% refinement |
+|---|---|---|
+| Menubar identity and utility controls | Aurelia mark, workspace identity, reconnect/install, command palette | Kept the mark and palette discoverable while compact layouts yield space from secondary labels |
+| Menu trigger state | Seven built-in menus plus plugin-added menu entries | Active and hover states share the gold tint; keyboard focus retains the shared visible ring |
+| Menu item detail | Labels, shortcut hints, section labels, separators, disabled commands | Kept shortcut hints visually secondary and menu rows at a stable 28px minimum |
+| Explorer folder disclosure | Folder chevrons, expanded state, indentation | Preserved a small rotation cue and consistent indentation without adding decorative folder chrome |
+| Explorer file identity | Extension-color dot and filename | Kept the dot subordinate to the filename; extension text remains the non-color identifier |
+| Tree row selection and actions | Hover, active file, keyboard focus, inline new-file action | Active file has a stronger surface/edge; row actions appear on pointer hover or keyboard focus |
+| Tree context menu | File/folder actions anchored to the pointer | Reuses the bounded menu surface and visible keyboard focus instead of creating a second menu style |
+| Breadcrumb and no-file state | Active path segments and muted “No file open” state | Kept active path gold and supporting path text muted; long paths remain clipped within the editor width |
+| Editor tab states | Active/inactive file, close target, unsaved marker | Kept the active top edge distinct, close target at 24px, and unsaved state legible without increasing pulse intensity |
+| Line-number gutter | Right-aligned line numbers and gutter divider | Retained tabular numerals and stable gutter width so code alignment does not shift as line count grows |
+| Code surface browser details | Caret, selected text, wrapped text, scrollbars | Preserved gold caret/selection and stable scrollbar gutter as part of the editor’s visual system |
+| Preview toolbar identity and actions | PREVIEW badge, current path, Refresh, Pop Out, Code | At mobile widths keep the badge, hide the redundant path below 400px (the file remains named in the tab/breadcrumb), and keep action labels unbroken in a scrollable strip |
+| Markdown preview reading surface | Headings, prose, lists, inline code, fenced code | Center the capped reading measure, use fluid side padding, and remove redundant top margin from the first rendered block |
+| HTML/SVG preview frame | Sandboxed document surface and dark editor seam | Kept the preview document background explicit and the frame edge subtle; preview content remains isolated from editor chrome |
+| Command palette result variants | Command category/shortcut, quick-open filename/language, selected/no-match states | Kept result types distinguishable through labels and metadata as well as the shared selected-row treatment |
+| Dialog composition | Backdrop, title/close, scrolling body, action footer | Kept protected focus and independent body scrolling; mobile bounds leave the header and footer usable |
+| Preference form rows | Labels, numeric/select fields, checkboxes, save/cancel actions | Preserved label-control alignment and gold checkbox accent without adding visual weight to secondary settings |
+| Bottom panel variants | Console timestamps/severity, workspace search input/count/results, tabs | Kept output mono-spaced and scanable while selected tabs remain indicated by color and underline |
+| Plugin host navigation | Sidebar/right-pane tabs, host close action, injected content | Retained plugin-owned visuals while host tabs and close actions keep the editor’s shared control language |
+| Status details and plugin slots | Workspace source, plugin state, cursor position, language, encoding, extension slots | Kept cursor values tabular and prioritized cursor/language over secondary details at narrow widths |
+| Toast and update notice states | Info/error/success edge, action button, duplicate and stacked notices | Preserved semantic edge colors and capped repeated notices so transient messages do not cover the workbench |
+| Menu entrance | `menu-in` fade and 3px downward settle | Kept the popover reveal under 100ms so it confirms the selected trigger without delaying keyboard use |
+| Palette/dialog entrance | `overlay-in` fade and slight scale settle over the dimmed backdrop | Kept protected modal focus and a brief arrival cue; the backdrop remains an orientation layer, not a decorative surface |
+| Toast entrance and expiry | `toast-in` short rise/fade, timed dismissal, duplicate collapse, five-item cap | Preserved clear arrival and bounded stacking; actionable notices remain visible longer than passive notices |
+| Unsaved-file marker | `dirty-pulse` opacity cycle on the active tab | Kept the save-state cue distinct but restrained so it does not compete with code |
+| Folder disclosure motion | Chevron’s short rotation and color change on expand/collapse | Preserved a direct spatial cue tied to the folder state |
+| Splitter feedback | Hover/drag color and opacity transition | Kept the visual affordance transient and avoided animating layout dimensions |
+| Button feedback | Hover color/border changes and brief pressed translation on primary actions | Preserved immediate state feedback with explicit, short transitions |
+| Reduced-motion preference | Global short-circuit for nonessential animation and transitions | Kept state changes immediate without requiring motion to understand selection or completion |
+| Installed-window composition | Safe-area/title-bar insets and draggable/non-draggable controls | Preserved OS breathing room while keeping interactive controls outside the draggable region |
+
+**New rendered findings:** at 1440px the Markdown reading column was fixed at 860px but left-aligned in a 1249px preview pane; at 320px the preview action buttons consumed the toolbar, wrapped their labels, and collapsed the badge/path. The preview column is now centered with responsive gutters; on mobile, the badge remains visible, the redundant path is hidden below 400px, and action labels scroll without wrapping.
+
 ---
 
 ## 5. Phase 5 — PWA & Permissions Checklist (verified)
@@ -378,4 +450,14 @@ Legend: **P1** = Pass #1 improvement, **P2** = Pass #2 improvement (distinct fro
 
 ---
 
+### Follow-up reliability pass — 2026-12-09
+
+The app remains a dependency-free single-page editor: `index.html` is the shell, `style.css` the visual system, `script.js` contains helpers, IndexedDB handle persistence, EventBus, StorageService, FileSystemManager, CommandRegistry, UIManager, PluginManager, AureliaEditor and boot wiring; `manifest.json` describes installation and file handling; `sw.js` (cache v6, 25 precache entries) owns offline caching and controlled updates; `icons/` supplies app and shortcut artwork. `plugins.json` is not present in the current workspace; plugin discovery remains optional and its absence does not block boot. The detailed per-element inventories above remain the module-level review.
+
+One lifecycle edge case was corrected in `PluginManager`: plugin disposers now run sequentially in reverse registration order and are awaited both after unload and when activation fails. This makes async teardown deterministic and ensures rejected cleanup promises are logged and isolated like synchronous cleanup errors. The `ctx.*` plugin API shape and normal synchronous-plugin behavior are unchanged; the plugin guide now documents awaited async cleanup.
+
 *Every change in this audit is individually reversible; no public plugin API surface (`ctx.*`) was altered — only extended additively (`getSelection().direction`, `describePluginAPI().pwa`).*
+
+### Copilot project integration
+
+`copilot_plugin.js` is now a standalone optional plugin in the project root; the editor's existing plugin manager can load it, but the app does not auto-enable it. `COPILOT_ARCHITECTURE.md` documents its provider, planning, tool, edit, and verification boundaries. Focused Node tests in `copilot_plugin.test.mjs` cover path safety, write scope, task graph validation, and dependency readiness. Planned tasks with declared files are write-scoped; research steps and Ask mode cannot stage writes. Unscoped tasks are serialized to avoid racing scoped file owners.

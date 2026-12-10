@@ -101,6 +101,7 @@ const detectLanguage = (p = '') => {
     htm: 'HTML5',
     css: 'CSS3',
     md: 'Markdown',
+    markdown: 'Markdown',
     svg: 'SVG',
     py: 'Python',
     sh: 'Shell',
@@ -609,6 +610,7 @@ class FileSystemManager {
   }
 
   resetVirtualWorkspace() {
+    this.persistDebounced.cancel();
     this.mode = 'virtual';
     this.rootHandle = null;
     this.pendingHandle = null;
@@ -920,6 +922,7 @@ class FileSystemManager {
         delete this.vfs.files[from];
         await this.writeFile(to, content, source, false);
       } else {
+        if (!this.vfs.folders.includes(from)) throw new Error(`Not found: ${from}`);
         this.vfs.folders = this.vfs.folders.map((f) =>
           f === from ? to : f.startsWith(`${from}/`) ? `${to}/${f.slice(from.length + 1)}` : f
         );
@@ -1274,6 +1277,7 @@ class UIManager {
         e.preventDefault();
         this.#stepFind(e.shiftKey ? -1 : 1);
       } else if (e.key === 'Escape') {
+        e.stopPropagation();
         this.closeFindBar();
       }
     });
@@ -1295,8 +1299,10 @@ class UIManager {
     });
     this.el.paletteInput.addEventListener('input', () => this.#renderPalette());
     this.el.paletteInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') this.closePalette();
-      else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        this.closePalette();
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         const rows = [...this.el.paletteResults.querySelectorAll('.palette-row')];
         if (!rows.length) return;
@@ -1413,12 +1419,15 @@ class UIManager {
         dd.appendChild(lbl);
       } else {
         const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.disabled = Boolean(item.disabled);
         btn.className = `menu-item ${item.disabled ? 'disabled' : ''}`;
         btn.innerHTML = `
           <span>${escapeHtml(item.label)}</span>
           ${item.shortcut ? `<span class="menu-shortcut">${escapeHtml(item.shortcut)}</span>` : ''}
         `;
         btn.onclick = () => {
+          if (item.disabled) return;
           this.closeMenus();
           Promise.resolve(
             item.onClick ? item.onClick() : item.command ? this.app.commands.execute(item.command) : undefined
@@ -1537,8 +1546,12 @@ class UIManager {
         fn: async () => {
           const name = await this.prompt({ title: 'New Folder', label: `Inside ${node.path}/`, placeholder: 'sub' });
           if (name) {
-            await this.app.fs.createFolder(`${node.path}/${name}`);
-            this.expandedFolders.add(node.path);
+            try {
+              await this.app.fs.createFolder(`${node.path}/${name}`);
+              this.expandedFolders.add(node.path);
+            } catch (err) {
+              this.toast(`Cannot create folder: ${err.message}`, 'error');
+            }
           }
         }
       });
@@ -1564,7 +1577,13 @@ class UIManager {
       label: 'Rename',
       fn: async () => {
         const next = await this.prompt({ title: 'Rename', label: 'New path', value: node.path });
-        if (next && next !== node.path) await this.app.fs.rename(node.path, next);
+        if (next && next !== node.path) {
+          try {
+            await this.app.fs.rename(node.path, next);
+          } catch (err) {
+            this.toast(`Rename failed: ${err.message}`, 'error');
+          }
+        }
       }
     });
     actions.push({
@@ -1578,7 +1597,13 @@ class UIManager {
       label: 'Delete',
       fn: async () => {
         const ok = await this.confirm({ title: 'Delete', message: `Delete "${node.path}"?`, confirmLabel: 'Delete' });
-        if (ok) await this.app.fs.delete(node.path);
+        if (ok) {
+          try {
+            await this.app.fs.delete(node.path);
+          } catch (err) {
+            this.toast(`Delete failed: ${err.message}`, 'error');
+          }
+        }
       }
     });
 
@@ -1629,7 +1654,7 @@ class UIManager {
       dir = dirname(dir);
     }
 
-    this.#renderActiveEditor();
+    await this.#renderActiveEditor();
     this.renderTabs();
     this.renderTree();
     this.saveSessionDebounced();
@@ -1801,7 +1826,7 @@ class UIManager {
       .replace(/\n{2,}/g, '</p><p>')
       .replace(/\n/g, '<br>');
 
-    html = `<p>${html}</p>`.replace(new RegExp(`${token}_(\d+)@@`, 'g'), (_, i) => blocks[Number(i)]);
+    html = `<p>${html}</p>`.replace(new RegExp(`${token}_(\\d+)@@`, 'g'), (_, i) => blocks[Number(i)]);
     return html;
   }
 
@@ -1812,7 +1837,7 @@ class UIManager {
     const ext = extOf(path);
     this.el.previewPath.textContent = path;
 
-    if (ext === 'md') {
+    if (ext === 'md' || ext === 'markdown') {
       this.el.previewFrame.classList.add('hidden');
       this.el.previewMarkdown.classList.remove('hidden');
       const md = await this.#readLiveContent(path);
@@ -2128,11 +2153,12 @@ class UIManager {
   }
 
   closeFindBar() {
+    if (this.el.findBar.classList.contains('hidden')) return;
     this.el.findBar.classList.add('hidden');
     this.el.codeEditor.focus();
   }
 
-  #runFind() {
+  #runFind(preferredStart = null) {
     const q = this.el.findInput.value;
     this._lastFindQuery = q;
     this.findMatches = [];
@@ -2150,8 +2176,16 @@ class UIManager {
       if (this.findMatches.length >= 10000) break; // pathological-input guard
       idx = haystack.indexOf(needle, idx + Math.max(1, needle.length));
     }
-    if (this.findMatches.length) this.#stepFind(1, 0);
-    else this.el.findCount.textContent = '0/0';
+    if (this.findMatches.length) {
+      let targetIdx = 0;
+      if (preferredStart !== null) {
+        const nextIdx = this.findMatches.findIndex((m) => m.start >= preferredStart);
+        targetIdx = nextIdx === -1 ? 0 : nextIdx;
+      }
+      this.#stepFind(1, targetIdx);
+    } else {
+      this.el.findCount.textContent = '0/0';
+    }
   }
 
   #stepFind(delta, forceIdx = null) {
@@ -2178,9 +2212,13 @@ class UIManager {
     const m = this.findMatches[this.findIndex];
     const rep = this.el.replaceInput.value;
     const ta = this.el.codeEditor;
-    ta.value = ta.value.slice(0, m.start) + rep + ta.value.slice(m.end);
+    const prevTop = ta.scrollTop;
+    const prevLeft = ta.scrollLeft;
+    ta.setRangeText(rep, m.start, m.end, 'end');
+    ta.scrollTop = prevTop;
+    ta.scrollLeft = prevLeft;
     ta.dispatchEvent(new Event('input'));
-    this.#runFind();
+    this.#runFind(m.start + rep.length);
   }
 
   #replaceAll() {
@@ -2191,9 +2229,10 @@ class UIManager {
     const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const regex = new RegExp(escaped, this.findCaseSensitive ? 'g' : 'gi');
     const count = (ta.value.match(regex) || []).length;
+    if (!count) return this.toast('No matches to replace');
     const prevTop = ta.scrollTop;
     const prevLeft = ta.scrollLeft;
-    ta.value = ta.value.replace(regex, () => rep);
+    ta.setRangeText(ta.value.replace(regex, () => rep), 0, ta.value.length, 'end');
     ta.scrollTop = prevTop;
     ta.scrollLeft = prevLeft;
     ta.dispatchEvent(new Event('input'));
@@ -2492,10 +2531,10 @@ class UIManager {
 
   prompt({ title = 'Input', label = '', value = '', placeholder = '' }) {
     return new Promise((resolve) => {
-      this._modalResolve = resolve;
       this.showModal({
         title,
         render: (body, footer) => {
+          this._modalResolve = resolve;
           body.innerHTML = `
             ${label ? `<label class="field-label">${escapeHtml(label)}</label>` : ''}
             <input type="text" class="thin-input" id="modal-prompt-inp" value="${escapeHtml(value)}" placeholder="${escapeHtml(placeholder)}" spellcheck="false" autocomplete="off" enterkeyhint="done" />
@@ -2515,7 +2554,10 @@ class UIManager {
               e.preventDefault();
               ok();
             }
-            if (e.key === 'Escape') this.closeModal(null);
+            if (e.key === 'Escape') {
+              e.stopPropagation();
+              this.closeModal(null);
+            }
           };
         }
       });
@@ -2524,10 +2566,10 @@ class UIManager {
 
   confirm({ title = 'Confirm', message = '', confirmLabel = 'Confirm' }) {
     return new Promise((resolve) => {
-      this._modalResolve = resolve;
       this.showModal({
         title,
         render: (body, footer) => {
+          this._modalResolve = resolve;
           body.innerHTML = `<p style="margin:0;color:var(--text-dim)">${escapeHtml(message)}</p>`;
           footer.innerHTML = `
             <button class="btn-ghost-sm" id="modal-cancel">Cancel</button>
@@ -2690,7 +2732,7 @@ class PluginManager {
       const cleanup = await def.activate(ctx);
       if (typeof cleanup === 'function') disposables.push(cleanup);
     } catch (err) {
-      this.#disposeAll(disposables);
+      await this.#disposeAll(disposables);
       throw err;
     }
 
@@ -2710,7 +2752,7 @@ class PluginManager {
       } catch (err) {
         console.error(`[Plugin] deactivate error (${id}):`, err);
       }
-      this.#disposeAll(rec.disposables);
+      await this.#disposeAll(rec.disposables);
       this.loaded.delete(id);
       this.app.ui.logOutput(`Unloaded plugin: ${id}`);
       this.app.events.emit('plugin:unloaded', { id }); // emit after state is consistent
@@ -2750,10 +2792,10 @@ class PluginManager {
     }
   }
 
-  #disposeAll(list) {
+  async #disposeAll(list) {
     for (const fn of [...list].reverse()) {
       try {
-        fn();
+        await fn();
       } catch (err) {
         console.error('[Plugin] dispose error:', err);
       }
@@ -2799,11 +2841,19 @@ class PluginManager {
             `;
 
             card.querySelector('[data-toggle]')?.addEventListener('click', async () => {
-              await this.setEnabled(id, !isLoaded);
+              try {
+                await this.setEnabled(id, !isLoaded);
+              } catch (err) {
+                this.app.ui.toast(`Plugin error: ${err.message}`, 'error');
+              }
               renderList();
             });
             card.querySelector('[data-reload]')?.addEventListener('click', async () => {
-              await this.setEnabled(id, true);
+              try {
+                await this.setEnabled(id, true);
+              } catch (err) {
+                this.app.ui.toast(`Plugin reload error: ${err.message}`, 'error');
+              }
               renderList();
             });
             card.querySelector('[data-remove]').addEventListener('click', async () => {
@@ -2812,9 +2862,11 @@ class PluginManager {
                 message: `Remove "${id}" from the editor?`,
                 confirmLabel: 'Remove'
               });
-              if (!sure) return;
-              await this.unload(id, { removeFromRegistry: true });
-              renderList();
+              if (sure) {
+                await this.unload(id, { removeFromRegistry: true });
+                this.app.ui.toast(`Removed plugin: ${id}`, 'gold');
+              }
+              this.openManagerModal();
             });
             body.appendChild(card);
           }
@@ -2848,7 +2900,7 @@ export default {
   activate(ctx) {
     // Runs immediately with unrestricted editor, FS, DOM & localStorage access.
     return () => {
-      // Optional cleanup on unload/reload
+      // Optional cleanup on unload/reload; cleanup may be async and is awaited.
     };
   }
 };
@@ -2945,6 +2997,7 @@ class AureliaEditor {
       if (typeof fn === 'function') disposables.push(fn);
       return fn;
     };
+    let overlayDisposableAdded = false;
 
     return {
       apiVersion: PluginManager.API_VERSION,
@@ -3068,8 +3121,8 @@ class AureliaEditor {
           }
           ov.classList.remove('hidden');
           renderFnOrNull(ov);
-          if (!this._overlayDisposableAdded) {
-            this._overlayDisposableAdded = true;
+          if (!overlayDisposableAdded) {
+            overlayDisposableAdded = true;
             track(() => {
               ov.innerHTML = '';
               ov.classList.add('hidden');
@@ -3312,7 +3365,7 @@ class AureliaEditor {
         const lines = ta.value.slice(blockStart, blockEnd).split('\n');
         const allCommented = lines.every((l) => !l.trim() || l.startsWith(prefix));
         const nextBlock = lines
-          .map((l) => (allCommented ? l.slice(prefix.length) : l && prefix + l))
+          .map((l) => (allCommented ? (l.startsWith(prefix) ? l.slice(prefix.length) : l) : l && prefix + l))
           .join('\n');
         ta.setSelectionRange(blockStart, blockEnd);
         document.execCommand('insertText', false, nextBlock); // undoable comment toggle
@@ -3459,8 +3512,11 @@ class AureliaEditor {
         onClick: async () => {
           const ok = await this.ui.confirm({ title: 'Reset Workspace', message: 'Restore starter virtual workspace?', confirmLabel: 'Reset' });
           if (ok) {
+            this.ui.autoSaveDebounced.cancel();
             this.ui.tabs.clear();
             this.ui.activeFile = null;
+            this.ui.expandedFolders = new Set(['src', 'plugins']);
+            this.ui.el.btnReconnectFolder.classList.add('hidden');
             this.fs.resetVirtualWorkspace();
             this.ui.toast('Workspace reset to starter files', 'gold');
           }
@@ -3533,7 +3589,7 @@ class AureliaEditor {
       const items = [
         { label: 'Import Plugin from URL / Path…', command: 'plugins.importUrl' },
         { label: 'Import Plugin (.js File)…', command: 'plugins.importFile' },
-        { label: 'Load Active File as Plugin', command: 'plugins.loadActive', disabled: !this.ui.activeFile?.endsWith('.js') },
+        { label: 'Load Active File as Plugin', command: 'plugins.loadActive', disabled: !/\.(js|mjs)$/.test(this.ui.activeFile || '') },
         { type: 'separator' },
         { label: `Manage Plugins (${this.plugins.loaded.size})…`, command: 'plugins.manage' },
         { label: 'Create Starter Plugin Template', command: 'plugins.createTemplate' },
@@ -3591,11 +3647,17 @@ class AureliaEditor {
       const mod = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
       if (e.key === 'Escape') {
-        this.ui.closeMenus();
-        this.ui.closePalette();
-        this.ui.el.treeContextMenu.classList.add('hidden');
-        if (!this.ui.el.modalBackdrop.classList.contains('hidden')) this.ui.closeModal(null);
-        if (!this.ui.el.findBar.classList.contains('hidden')) this.ui.closeFindBar();
+        if (this.ui.openMenuId) {
+          this.ui.closeMenus();
+        } else if (!this.ui.el.treeContextMenu.classList.contains('hidden')) {
+          this.ui.el.treeContextMenu.classList.add('hidden');
+        } else if (!this.ui.el.palette.classList.contains('hidden')) {
+          this.ui.closePalette();
+        } else if (!this.ui.el.modalBackdrop.classList.contains('hidden')) {
+          this.ui.closeModal(null);
+        } else if (!this.ui.el.findBar.classList.contains('hidden')) {
+          this.ui.closeFindBar();
+        }
       } else if (mod && k === 's' && e.shiftKey) {
         e.preventDefault();
         this.commands.execute('file.saveAll');
@@ -3868,6 +3930,7 @@ class AureliaEditor {
 
     this.events.on('fs:changed', (evt) => this.ui.handleFsChanged(evt));
     this.events.on('fs:ready', () => {
+      this.ui.autoSaveDebounced.cancel();
       this.ui.tabs.clear();
       this.ui.previewingFiles.clear();
       this.ui.activeFile = null;

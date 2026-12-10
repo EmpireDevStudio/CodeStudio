@@ -16,7 +16,7 @@
  *              Cross-origin and non-GET requests always go to the network.
  */
 
-const CACHE_NAME = 'aurelia-editor-v5';
+const CACHE_NAME = 'aurelia-editor-v14';
 
 const APP_SHELL = [
   './',
@@ -24,7 +24,6 @@ const APP_SHELL = [
   './style.css',
   './script.js',
   './manifest.json',
-  './icons/icon.svg',
   './icons/favicon.svg',
   './icons/favicon.ico',
   './icons/apple-touch-icon.png',
@@ -49,7 +48,11 @@ const APP_SHELL = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL))
+    caches.open(CACHE_NAME).then((cache) =>
+      cache.addAll(APP_SHELL.map((path) =>
+        new Request(new URL(path, self.registration.scope), { cache: 'reload' })
+      ))
+    )
   );
 });
 
