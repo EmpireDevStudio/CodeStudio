@@ -44,6 +44,29 @@ export const normalizeCopilotPath = (input) => {
   return path;
 };
 
+export const normalizeCopilotCheckpointEntry = (entry = {}) =>
+  entry?.type === 'rename'
+    ? { ...entry, oldPath: normalizeCopilotPath(entry.oldPath), newPath: normalizeCopilotPath(entry.newPath) }
+    : { ...entry, path: normalizeCopilotPath(entry.path) };
+
+export const normalizeCopilotCheckpointPaths = (paths = []) => {
+  const normalized = [];
+  const seen = new Set();
+  let invalidCount = 0;
+  for (const candidate of Array.isArray(paths) ? paths : []) {
+    try {
+      const path = normalizeCopilotPath(candidate);
+      if (!seen.has(path)) {
+        seen.add(path);
+        normalized.push(path);
+      }
+    } catch {
+      invalidCount++;
+    }
+  }
+  return { normalized, invalidCount };
+};
+
 export const createCopilotWritePathGuard = (targetFiles = [], strict = false) => {
   const targets = new Set((Array.isArray(targetFiles) ? targetFiles : []).filter(Boolean).map(normalizeCopilotPath));
   return (input) => {
@@ -62,6 +85,19 @@ export const canCopilotWrite = (tool, mode, allowWrites = true) =>
 export const clampCopilotInteger = (value, min, max, fallback) => {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? Math.min(max, Math.max(min, Math.trunc(parsed))) : fallback;
+};
+
+export const copilotLiveModuleSpecifier = (path) => `aurelia-vfs:${encodeURIComponent(String(path))}`;
+
+export const encodeCopilotLiveModuleDataUrl = (source) => {
+  const bytes = new TextEncoder().encode(String(source ?? ''));
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  const url = `data:text/javascript;base64,${btoa(binary)}`;
+  if (url.length > 1800000) throw new Error('Live preview module exceeds the safe data-URL limit.');
+  return url;
 };
 
 export const inspectTaskGraph = (tasks = []) => {
@@ -89,7 +125,14 @@ export const inspectTaskGraph = (tasks = []) => {
     if (!id) addIssue(index, 'Task id is missing.');
     else if (indicesById.get(id).length > 1) addIssue(index, `Duplicate task id "${id}".`);
     const dependencies = Array.isArray(task?.dependsOn) ? task.dependsOn.map(String) : [];
+    if (dependencies.length > COPILOT_MAX_TASK_DEPENDENCIES) {
+      addIssue(index, `Task has ${dependencies.length} dependencies; the persisted task limit is ${COPILOT_MAX_TASK_DEPENDENCIES}.`);
+    }
+    const seenDependencies = new Set();
     for (const dependency of dependencies) {
+      if (seenDependencies.has(dependency)) addIssue(index, `Dependency "${dependency}" is listed more than once.`);
+      seenDependencies.add(dependency);
+      if (dependency === id) addIssue(index, `Task "${id}" cannot depend on itself.`);
       const matches = indicesById.get(dependency);
       if (!matches) addIssue(index, `Unknown dependency "${dependency}".`);
       else if (matches.length > 1) addIssue(index, `Dependency "${dependency}" is ambiguous because its id is duplicated.`);
@@ -133,29 +176,232 @@ export const inspectTaskGraph = (tasks = []) => {
   return issues.sort((a, b) => a.index - b.index);
 };
 
+const COPILOT_TASK_STAGE_BY_PHASE = Object.freeze({
+  discovery: 'discovery',
+  research: 'discovery',
+  design: 'design',
+  foundation: 'foundation',
+  skeleton: 'foundation',
+  setup: 'foundation',
+  scaffold: 'foundation',
+  implementation: 'implementation',
+  module: 'implementation',
+  detail: 'implementation',
+  integration: 'integration',
+  verification: 'verification',
+  verify: 'verification',
+  review: 'review',
+  delivery: 'delivery',
+  polish: 'delivery'
+});
+
+export const normalizeCopilotTask = (task = {}, index = 0) => {
+  const phase = String(task.phase || 'module').trim().toLowerCase();
+  const title = String(task.title || '').trim().slice(0, 160) || `Task ${index + 1}`;
+  const files = Array.isArray(task.files) ? [...new Set(task.files.map(String).map((file) => file.trim()).filter(Boolean))] : [];
+  const defaultStage = COPILOT_TASK_STAGE_BY_PHASE[phase] || 'implementation';
+  const requestedStage = String(task.stage || defaultStage).trim().toLowerCase();
+  const stage = Object.values(COPILOT_TASK_STAGE_BY_PHASE).includes(requestedStage) ? requestedStage : defaultStage;
+  const fileLabel = files.join(', ');
+  const fallbackCriteria = phase === 'research'
+    ? `Inspect ${fileLabel || 'the relevant project context'} and record evidence-based findings without changing files.`
+    : stage === 'review'
+      ? `Review ${fileLabel || 'the relevant project scope'} against the project contract; report actionable findings and do not claim unresolved work is complete.`
+      : files.length
+        ? `Complete ${fileLabel} in accordance with the project contract; target files exist, pass syntax checks, and satisfy the task instructions.`
+        : `Complete the task against the project contract; verify the result and record any remaining limitation or follow-up.`;
+  const acceptanceCriteria = String(task.acceptanceCriteria || '').trim().slice(0, 500) ||
+    fallbackCriteria;
+  return {
+    ...task,
+    id: String(task.id || `T${index + 1}`).trim().slice(0, 80),
+    phase,
+    stage,
+    title,
+    files,
+    dependsOn: Array.isArray(task.dependsOn) ? [...new Set(task.dependsOn.map(String).map((id) => id.trim()).filter(Boolean))] : [],
+    instructions: String(task.instructions || title).trim().slice(0, 1400),
+    acceptanceCriteria,
+    priority: clampCopilotInteger(task.priority, 0, 100, 50),
+    reviewGate: files.length > 0 || (
+      task.reviewGate === undefined
+        ? ['integration', 'verification', 'review', 'delivery'].includes(stage)
+        : Boolean(task.reviewGate)
+    )
+  };
+};
+
+export const hasCopilotTaskVerificationEvidence = (task) => {
+  if (task?.verification?.status !== 'pass') return false;
+  if (!task.reviewGate) return true;
+  return Array.isArray(task.verification.checks) &&
+    (task.verification.checks.includes('reviewer-approval') || task.verification.checks.includes('review-not-needed'));
+};
+
+export const getCopilotTaskIdentityKey = (task = {}) => {
+  const phase = String(task?.phase || '').trim().toLowerCase();
+  const title = String(task?.title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const files = [...new Set((Array.isArray(task?.files) ? task.files : [])
+    .map((file) => {
+      const rawPath = String(file).trim();
+      try {
+        return normalizeCopilotPath(rawPath);
+      } catch {
+        return rawPath.replace(/\\/g, '/');
+      }
+    })
+    .filter(Boolean))].sort();
+  if (!phase && !title && !files.length) return '';
+  return `${phase}\0${title}\0${files.join('\0')}`;
+};
+
+export const encodeCopilotTaskGraph = (tasks = [], maxNodes = 500, maxEdges = 2000) => {
+  const nodeLimit = clampCopilotInteger(maxNodes, 1, 2000, 500);
+  const edgeLimit = clampCopilotInteger(maxEdges, 1, 10000, 2000);
+  const list = Array.isArray(tasks) ? tasks : [];
+  const kept = list.slice(0, nodeLimit);
+  const indexes = new Map(kept.map((task, index) => [String(task?.id || ''), index]).filter(([id]) => id));
+  const edges = [];
+  let truncated = list.length > nodeLimit;
+  for (let index = 0; index < kept.length; index++) {
+    for (const dependencyId of Array.isArray(kept[index]?.dependsOn) ? kept[index].dependsOn : []) {
+      const dependencyIndex = indexes.get(String(dependencyId));
+      if (dependencyIndex === undefined) continue;
+      if (edges.length >= edgeLimit) {
+        truncated = true;
+        break;
+      }
+      edges.push([dependencyIndex, index]);
+    }
+    if (truncated && edges.length >= edgeLimit) break;
+  }
+  return {
+    format: 'aurelia-task-graph-v1',
+    nodes: kept.map((task, index) => ({
+      id: String(task?.id || `task-${index + 1}`).slice(0, 80),
+      stage: String(task?.stage || COPILOT_TASK_STAGE_BY_PHASE[String(task?.phase || '').toLowerCase()] || 'implementation').slice(0, 32),
+      status: String(task?.status || 'pending').slice(0, 20),
+      priority: clampCopilotInteger(task?.priority, 0, 100, 50),
+      reviewGate: Boolean(task?.reviewGate),
+      reviewStatus: task?.reviewGate
+        ? (hasCopilotTaskVerificationEvidence(task) ? 'passed' : 'pending')
+        : 'not_required'
+    })),
+    edges,
+    truncated
+  };
+};
+
+export const validateCopilotTaskMutation = (tasks = [], candidate, replaceId = '') => {
+  let removed = false;
+  const existing = (Array.isArray(tasks) ? tasks : []).filter((task) => {
+    if (!removed && replaceId && String(task?.id || '') === String(replaceId)) {
+      removed = true;
+      return false;
+    }
+    return true;
+  });
+  const list = existing.concat(candidate ? [candidate] : []);
+  const issues = inspectTaskGraph(list).map((issue) => issue.reason);
+  const candidateKey = getCopilotTaskIdentityKey(candidate);
+  if (candidateKey && existing.some((task) => getCopilotTaskIdentityKey(task) === candidateKey)) {
+    issues.push(`Duplicate task intent and file scope for "${String(candidate?.title || candidate?.id || 'task').slice(0, 100)}".`);
+  }
+  return issues;
+};
+
+export const reopenCopilotTaskDependents = (tasks = [], changedTaskId) => {
+  const list = (Array.isArray(tasks) ? tasks : []).map((task) => ({ ...task }));
+  const changedId = String(changedTaskId ?? '').trim();
+  if (!changedId || !list.some((task) => String(task?.id ?? '') === changedId)) return list;
+  const affected = new Set([changedId]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const task of list) {
+      if (task.status !== 'done' || !Array.isArray(task.dependsOn)) continue;
+      if (!task.dependsOn.some((id) => affected.has(String(id)))) continue;
+      task.status = 'pending';
+      task.note = 'Reopened because a prerequisite changed and must be revalidated.';
+      delete task.fileDigests;
+      delete task.verification;
+      delete task.verifiedAt;
+      affected.add(String(task.id));
+      changed = true;
+    }
+  }
+  return list;
+};
+
+export const getCopilotActiveTaskDependents = (tasks = [], changedTaskId) => {
+  const list = Array.isArray(tasks) ? tasks : [];
+  const changedId = String(changedTaskId ?? '').trim();
+  if (!changedId || !list.some((task) => String(task?.id ?? '') === changedId)) return [];
+  const affected = new Set([changedId]);
+  let expanded = true;
+  while (expanded) {
+    expanded = false;
+    for (const task of list) {
+      const id = String(task?.id ?? '');
+      if (!id || affected.has(id)) continue;
+      if (!Array.isArray(task?.dependsOn) || !task.dependsOn.some((dependency) => affected.has(String(dependency)))) continue;
+      affected.add(id);
+      expanded = true;
+    }
+  }
+  return list
+    .filter((task) => affected.has(String(task?.id ?? '')) &&
+      String(task?.id ?? '') !== changedId &&
+      ['running', 'verifying'].includes(task?.status))
+    .map((task) => String(task.id));
+};
+
 export const getReadyTaskIndexes = (tasks = []) => {
   const list = Array.isArray(tasks) ? tasks : [];
+  const completedIds = new Set(
+    list.filter((task) => task?.status === 'done').map((task) => String(task?.id ?? ''))
+  );
   return list
     .map((task, index) => {
       if (task?.status !== 'pending') return -1;
       const dependencies = Array.isArray(task.dependsOn) ? task.dependsOn : [];
-      return dependencies.every((id) =>
-        list.some((dependency) => String(dependency?.id ?? '') === String(id) && dependency.status === 'done')
-      ) ? index : -1;
+      return dependencies.every((id) => completedIds.has(String(id))) ? index : -1;
     })
-    .filter((index) => index >= 0);
+    .filter((index) => index >= 0)
+    .sort((left, right) =>
+      clampCopilotInteger(list[right]?.priority, 0, 100, 50) - clampCopilotInteger(list[left]?.priority, 0, 100, 50) ||
+      left - right
+    );
 };
 
 export const getFailedTaskDependencies = (task, tasks = []) => {
   const list = Array.isArray(tasks) ? tasks : [];
-  return (Array.isArray(task?.dependsOn) ? task.dependsOn : []).filter((id) =>
-    list.some((dependency) =>
-      String(dependency?.id ?? '') === String(id) && ['failed', 'blocked'].includes(dependency.status)
-    )
+  const failedIds = new Set(
+    list.filter((dependency) => ['failed', 'blocked'].includes(dependency?.status))
+      .map((dependency) => String(dependency?.id ?? ''))
   );
+  return (Array.isArray(task?.dependsOn) ? task.dependsOn : [])
+    .filter((id) => failedIds.has(String(id)));
 };
 
 export const TASK_MAX_ATTEMPTS = 4;
+export const COPILOT_MAX_PROJECT_TASKS = 500;
+export const COPILOT_MAX_TASK_DEPENDENCIES = 40;
+const COPILOT_TASK_TRANSITIONS = Object.freeze({
+  pending: Object.freeze(['running', 'blocked', 'failed']),
+  running: Object.freeze(['verifying', 'failed', 'blocked']),
+  verifying: Object.freeze(['done', 'failed', 'running', 'blocked']),
+  done: Object.freeze([]),
+  failed: Object.freeze(['pending']),
+  blocked: Object.freeze(['pending'])
+});
+
+export const canCopilotTaskTransition = (currentStatus, nextStatus) => {
+  const transitions = Object.prototype.hasOwnProperty.call(COPILOT_TASK_TRANSITIONS, currentStatus)
+    ? COPILOT_TASK_TRANSITIONS[currentStatus]
+    : [];
+  return transitions.includes(nextStatus);
+};
 
 export const getRecoverableTaskIndexes = (tasks = [], maxAttempts = TASK_MAX_ATTEMPTS) => {
   const list = Array.isArray(tasks) ? tasks : [];
@@ -170,13 +416,22 @@ export const getRecoverableTaskIndexes = (tasks = [], maxAttempts = TASK_MAX_ATT
 
 export const getUnblockedTaskIndexes = (tasks = []) => {
   const list = Array.isArray(tasks) ? tasks : [];
+  const dependenciesById = new Map();
+  for (const candidate of list) {
+    const id = String(candidate?.id ?? '');
+    const dependency = dependenciesById.get(id);
+    dependenciesById.set(id, {
+      count: (dependency?.count || 0) + 1,
+      status: candidate?.status
+    });
+  }
   return list
     .map((task, index) => {
       const dependencies = Array.isArray(task?.dependsOn) ? task.dependsOn.map(String) : [];
       if (task?.status !== 'blocked' || task.cancelled || !dependencies.length) return -1;
       return dependencies.every((id) => {
-        const matches = list.filter((candidate) => String(candidate?.id ?? '') === id);
-        return matches.length === 1 && matches[0].status === 'done';
+        const dependency = dependenciesById.get(id);
+        return dependency?.count === 1 && dependency.status === 'done';
       }) ? index : -1;
     })
     .filter((index) => index >= 0);
@@ -319,6 +574,9 @@ export const getCopilotProjectPlanIssues = (blueprint, tasks = []) => {
   const list = splitMultiFileTasks(Array.isArray(tasks) ? tasks : []);
   const specs = extractBlueprintFileSpecs(blueprint);
   const issues = [];
+  if (list.length > COPILOT_MAX_PROJECT_TASKS) {
+    issues.push(`The task plan exceeds the ${COPILOT_MAX_PROJECT_TASKS}-task checkpoint limit.`);
+  }
   if (!specs.length) issues.push('The blueprint has no parseable project file inventory.');
 
   const unscoped = list.filter((task) => !Array.isArray(task?.files) || task.files.length !== 1);
@@ -453,7 +711,11 @@ export const hasCopilotBlockingWiringIssues = (wiring) =>
   ].some((key) => Array.isArray(wiring?.[key]) && wiring[key].length > 0);
 
 export const summarizeCopilotProjectProfile = (fileEntries = []) => {
-  const entries = fileEntries instanceof Map ? [...fileEntries.entries()] : Object.entries(fileEntries || {});
+  const entries = fileEntries instanceof Map
+    ? [...fileEntries.entries()]
+    : Array.isArray(fileEntries)
+      ? fileEntries.filter((entry) => Array.isArray(entry) && entry.length >= 2)
+      : Object.entries(fileEntries || {});
   const counts = new Map();
   const manifests = [];
   const scripts = new Set();
@@ -523,6 +785,16 @@ export const classifyCopilotProviderFailure = (error = {}) => {
   return { category: status ? 'provider_error' : 'unknown', retryable: Boolean(error.retryable), cooldown: Boolean(error.retryable) };
 };
 
+export const extractCopilotSseData = (buffer = '', flush = false) => {
+  const lines = String(buffer).split(/\r?\n/);
+  const remainder = flush ? '' : lines.pop() || '';
+  const data = lines
+    .filter((line) => line.startsWith('data:'))
+    .map((line) => line.slice(5).trim())
+    .filter((payload) => payload && payload !== '[DONE]');
+  return { data, remainder };
+};
+
 export const hashCopilotFileContent = (content = '') => {
   let hash = 2166136261;
   const text = String(content);
@@ -535,7 +807,7 @@ export const hashCopilotFileContent = (content = '') => {
 
 export const prepareCopilotResumeTasks = (tasks = [], currentFileDigests = {}) => {
   const resumed = (Array.isArray(tasks) ? tasks : []).map((task) => {
-    const copy = { ...task, files: Array.isArray(task.files) ? [...task.files] : [], dependsOn: Array.isArray(task.dependsOn) ? [...task.dependsOn] : [] };
+    const copy = normalizeCopilotTask(task);
     const fingerprints = task.fileDigests && typeof task.fileDigests === 'object' ? task.fileDigests : {};
     const sourceChanged = copy.status === 'done' && Object.entries(fingerprints).some(([path, digest]) =>
       digest === null || currentFileDigests[path] !== digest
@@ -543,6 +815,11 @@ export const prepareCopilotResumeTasks = (tasks = [], currentFileDigests = {}) =
     if (sourceChanged) {
       copy.status = 'pending';
       copy.note = 'Reopened on resume because a target file changed since its checkpoint.';
+      delete copy.verification;
+      delete copy.verifiedAt;
+    } else if (copy.status === 'done' && !hasCopilotTaskVerificationEvidence(copy)) {
+      copy.status = 'pending';
+      copy.note = 'Reopened because its checkpoint has no successful verification evidence.';
     } else if (['running', 'verifying', 'blocked'].includes(copy.status) || (copy.status === 'failed' && Number(copy.attempts || 0) < TASK_MAX_ATTEMPTS)) {
       copy.status = 'pending';
     }
@@ -557,6 +834,9 @@ export const prepareCopilotResumeTasks = (tasks = [], currentFileDigests = {}) =
       if (task.status === 'done' && task.dependsOn.some((id) => reopenedIds.has(String(id)))) {
         task.status = 'pending';
         task.note = 'Reopened because a prerequisite needs to be revalidated.';
+        delete task.fileDigests;
+        delete task.verification;
+        delete task.verifiedAt;
         changed = true;
       }
     }
@@ -635,11 +915,13 @@ export default {
       async get(key, fallback = null) {
         try {
           const db = await this.open();
-          return await new Promise((res) => {
+          return await new Promise((res, rej) => {
             const tx = db.transaction(IDB_STORE, 'readonly');
             const req = tx.objectStore(IDB_STORE).get(key);
             req.onsuccess = () => res(req.result !== undefined ? req.result : fallback);
-            req.onerror = () => res(fallback);
+            req.onerror = () => rej(req.error || tx.error || new Error('IndexedDB read failed.'));
+            tx.onerror = () => rej(tx.error || new Error('IndexedDB read transaction failed.'));
+            tx.onabort = () => rej(tx.error || new Error('IndexedDB read transaction aborted.'));
           });
         } catch {
           return ctx.storage.get(key, fallback);
@@ -653,6 +935,7 @@ export default {
             tx.objectStore(IDB_STORE).put(val, key);
             tx.oncomplete = res;
             tx.onerror = () => rej(tx.error);
+            tx.onabort = () => rej(tx.error || new Error('IndexedDB write transaction aborted.'));
           });
           return true;
         } catch (err) {
@@ -665,6 +948,7 @@ export default {
                 tx.objectStore(IDB_STORE).put(trimmed, key);
                 tx.oncomplete = res;
                 tx.onerror = () => rej(tx.error);
+                tx.onabort = () => rej(tx.error || new Error('IndexedDB quota-retry transaction aborted.'));
               });
               return true;
             } catch { /* fall through */ }
@@ -727,7 +1011,9 @@ export default {
       files: [],
       tasks: [],
       notes: [],
-      graph: { format: 'aurelia-graph-v1', nodes: [], edges: [], truncated: false }
+      graph: { format: 'aurelia-graph-v1', nodes: [], edges: [], truncated: false },
+      taskGraph: { format: 'aurelia-task-graph-v1', nodes: [], edges: [], truncated: false },
+      review: { version: 1, updatedAt: 0, gates: {}, history: [] }
     });
     const loadProjectMemory = async (workspace, scope) => {
       const saved = await idb.get(`project-memory-v2:${hashWorkspaceScope(scope)}`, null);
@@ -735,12 +1021,25 @@ export default {
       return {
         ...emptyProjectMemory(workspace, scope),
         ...saved,
+        goal: typeof saved.goal === 'string' ? saved.goal.slice(0, 1200) : '',
+        blueprint: typeof saved.blueprint === 'string' ? saved.blueprint.slice(0, 6000) : '',
         files: Array.isArray(saved.files) ? saved.files.slice(-300) : [],
         tasks: Array.isArray(saved.tasks) ? saved.tasks.slice(-100) : [],
         notes: Array.isArray(saved.notes) ? saved.notes.slice(-60) : [],
         graph: saved.graph && Array.isArray(saved.graph.nodes) && Array.isArray(saved.graph.edges)
           ? saved.graph
-          : emptyProjectMemory(workspace, scope).graph
+          : emptyProjectMemory(workspace, scope).graph,
+        taskGraph: saved.taskGraph && Array.isArray(saved.taskGraph.nodes) && Array.isArray(saved.taskGraph.edges)
+          ? saved.taskGraph
+          : emptyProjectMemory(workspace, scope).taskGraph,
+        review: saved.review && typeof saved.review === 'object'
+          ? {
+              version: 1,
+              updatedAt: Number(saved.review.updatedAt) || 0,
+              gates: saved.review.gates && typeof saved.review.gates === 'object' ? saved.review.gates : {},
+              history: Array.isArray(saved.review.history) ? saved.review.history.slice(-40) : []
+            }
+          : emptyProjectMemory(workspace, scope).review
       };
     };
     let activeMemoryWorkspace = workspaceMemoryScope();
@@ -749,6 +1048,27 @@ export default {
     let projectMemoryWriteQueue = Promise.resolve();
     let activeProjectRun = null;
     let projectCheckpointTimer = null;
+    const updateProjectReviewGate = (gate, status, summary = '') => {
+      if (!activeProjectRun) return;
+      if (!activeProjectRun.review || typeof activeProjectRun.review !== 'object') {
+        activeProjectRun.review = { version: 1, gates: {}, history: [] };
+      }
+      if (!activeProjectRun.review.gates || typeof activeProjectRun.review.gates !== 'object') {
+        activeProjectRun.review.gates = {};
+      }
+      const checkedAt = Date.now();
+      activeProjectRun.review.gates[gate] = {
+        status: String(status).slice(0, 24),
+        checkedAt,
+        summary: redactPersistedText(summary).slice(0, 360)
+      };
+      activeProjectRun.review.history = [
+        ...(Array.isArray(activeProjectRun.review.history) ? activeProjectRun.review.history : []),
+        { gate: String(gate).slice(0, 32), status: String(status).slice(0, 24), checkedAt }
+      ].slice(-40);
+      activeProjectRun.review.updatedAt = checkedAt;
+      scheduleProjectRunCheckpoint();
+    };
     const ensureProjectMemory = async () => {
       const scope = await resolveWorkspaceMemoryScope();
       const workspace = workspaceMemoryName();
@@ -774,11 +1094,26 @@ export default {
           nodes: projectMemory.graph.nodes.slice(0, 60),
           edges: projectMemory.graph.edges.slice(0, 120),
           truncated: projectMemory.graph.truncated
-        }
+        },
+        taskGraph: {
+          format: projectMemory.taskGraph.format,
+          nodes: projectMemory.taskGraph.nodes.slice(0, 80),
+          edges: projectMemory.taskGraph.edges.slice(0, 160),
+          truncated: projectMemory.taskGraph.truncated
+        },
+        review: projectMemory.review
       }).slice(0, 4200);
     };
     const saveProjectRunCheckpoint = async (run) => {
       if (!run?.workspaceScope) return false;
+      if (Array.isArray(run.tasks) && run.tasks.length > COPILOT_MAX_PROJECT_TASKS) {
+        throw new Error(`Project checkpoint exceeds the ${COPILOT_MAX_PROJECT_TASKS}-task safety limit.`);
+      }
+      if ((Array.isArray(run.tasks) ? run.tasks : []).some((task) =>
+        (Array.isArray(task?.dependsOn) ? task.dependsOn.length : 0) > COPILOT_MAX_TASK_DEPENDENCIES
+      )) {
+        throw new Error(`Project checkpoint contains a task with more than ${COPILOT_MAX_TASK_DEPENDENCIES} dependencies.`);
+      }
       const checkpoint = {
         version: 1,
         scope: run.workspaceScope,
@@ -788,20 +1123,51 @@ export default {
         goal: redactPersistedText(run.goal || '').slice(0, 1200),
         blueprint: redactPersistedText(run.blueprint || '').slice(0, 6000),
         updatedAt: Date.now(),
-        tasks: (Array.isArray(run.tasks) ? run.tasks : []).slice(0, 160).map((task) => ({
+        tasks: (Array.isArray(run.tasks) ? run.tasks : []).slice(0, COPILOT_MAX_PROJECT_TASKS).map((task) => ({
           id: String(task.id || '').slice(0, 40),
           phase: String(task.phase || '').slice(0, 32),
           title: redactPersistedText(task.title || '').slice(0, 160),
           files: (Array.isArray(task.files) ? task.files : []).map(String).filter((path) => !isSensitiveCopilotPath(path)).slice(0, 12),
-          dependsOn: (Array.isArray(task.dependsOn) ? task.dependsOn : []).map(String).slice(0, 40),
+          dependsOn: (Array.isArray(task.dependsOn) ? task.dependsOn : []).map(String).slice(0, COPILOT_MAX_TASK_DEPENDENCIES),
           instructions: redactPersistedText(task.instructions || '').slice(0, 1400),
           acceptanceCriteria: redactPersistedText(task.acceptanceCriteria || '').slice(0, 500),
+          stage: String(task.stage || '').slice(0, 32),
+          priority: clampCopilotInteger(task.priority, 0, 100, 50),
+          reviewGate: Boolean(task.reviewGate),
           status: String(task.status || 'pending').slice(0, 20),
           attempts: clampCopilotInteger(task.attempts, 0, TASK_MAX_ATTEMPTS, 0),
           note: redactPersistedText(task.note || '').slice(0, 400),
+          verification: task.verification && typeof task.verification === 'object'
+            ? {
+                status: String(task.verification.status || '').slice(0, 20),
+                checkedAt: Number(task.verification.checkedAt) || 0,
+                checks: (Array.isArray(task.verification.checks) ? task.verification.checks : []).map(String).slice(0, 12)
+              }
+            : null,
+          verifiedAt: Number(task.verifiedAt) || 0,
           failureHistory: (Array.isArray(task.failureHistory) ? task.failureHistory : []).slice(-TASK_MAX_ATTEMPTS).map((failure) => redactPersistedText(failure).slice(0, 500)),
           fileDigests: Object.fromEntries(Object.entries(task.fileDigests || {}).filter(([path]) => !isSensitiveCopilotPath(path)).slice(0, 12))
-        }))
+        })),
+        taskGraph: encodeCopilotTaskGraph(run.tasks),
+        review: run.review && typeof run.review === 'object'
+          ? {
+              version: 1,
+              updatedAt: Number(run.review.updatedAt) || 0,
+              gates: Object.fromEntries(Object.entries(run.review.gates || {}).slice(0, 12).map(([name, gate]) => [
+                String(name).slice(0, 32),
+                {
+                  status: String(gate?.status || 'pending').slice(0, 24),
+                  checkedAt: Number(gate?.checkedAt) || 0,
+                  summary: redactPersistedText(gate?.summary || '').slice(0, 360)
+                }
+              ])),
+              history: (Array.isArray(run.review.history) ? run.review.history : []).slice(-40).map((entry) => ({
+                gate: String(entry.gate || '').slice(0, 32),
+                status: String(entry.status || '').slice(0, 24),
+                checkedAt: Number(entry.checkedAt) || 0
+              }))
+            }
+          : { version: 1, updatedAt: 0, gates: {}, history: [] }
       };
       const stored = await idb.set(`project-run-checkpoint-v1:${hashWorkspaceScope(run.workspaceScope)}`, checkpoint);
       if (!stored) throw new Error('Workspace run checkpoint could not be persisted.');
@@ -836,18 +1202,54 @@ export default {
         if (update.goal) memory.goal = redactPersistedText(update.goal).slice(0, 700);
         if (update.blueprint) memory.blueprint = redactPersistedText(update.blueprint).slice(0, 3500);
         if (Array.isArray(update.tasks)) {
+          if (update.tasks.length > COPILOT_MAX_PROJECT_TASKS) {
+            throw new Error(`Project memory exceeds the ${COPILOT_MAX_PROJECT_TASKS}-task graph limit.`);
+          }
+          if (update.tasks.some((task) =>
+            (Array.isArray(task?.dependsOn) ? task.dependsOn.length : 0) > COPILOT_MAX_TASK_DEPENDENCIES
+          )) {
+            throw new Error(`Project memory contains a task with more than ${COPILOT_MAX_TASK_DEPENDENCIES} dependencies.`);
+          }
           memory.tasks = update.tasks.slice(-100).map((task) => ({
             id: String(task.id || '').slice(0, 40),
             title: redactPersistedText(task.title || '').slice(0, 140),
             status: String(task.status || 'pending').slice(0, 20),
+            phase: String(task.phase || '').slice(0, 32),
+            stage: String(task.stage || '').slice(0, 32),
             files: (Array.isArray(task.files) ? task.files : []).map(String).filter((path) => !isSensitiveCopilotPath(path)).slice(0, 8),
+            dependsOn: (Array.isArray(task.dependsOn) ? task.dependsOn : []).map(String).slice(0, COPILOT_MAX_TASK_DEPENDENCIES),
+            acceptanceCriteria: redactPersistedText(task.acceptanceCriteria || '').slice(0, 300),
+            reviewGate: Boolean(task.reviewGate),
+            verification: task.verification && typeof task.verification === 'object'
+              ? { status: String(task.verification.status || '').slice(0, 20), checkedAt: Number(task.verification.checkedAt) || 0 }
+              : null,
             attempts: clampCopilotInteger(task.attempts, 0, TASK_MAX_ATTEMPTS, 0),
             note: redactPersistedText(task.note || '').slice(0, 240)
           }));
+          memory.taskGraph = encodeCopilotTaskGraph(update.tasks);
           memory.notes = update.tasks
             .filter((task) => task.status !== 'pending')
             .slice(-60)
             .map((task) => redactPersistedText(`[${task.status}] ${task.id}: ${String(task.title || '').slice(0, 90)}${task.note ? ` — ${String(task.note).slice(0, 140)}` : ''}`));
+        }
+        if (update.review && typeof update.review === 'object') {
+          memory.review = {
+            version: 1,
+            updatedAt: Number(update.review.updatedAt) || Date.now(),
+            gates: Object.fromEntries(Object.entries(update.review.gates || {}).slice(0, 12).map(([name, gate]) => [
+              String(name).slice(0, 32),
+              {
+                status: String(gate?.status || 'pending').slice(0, 24),
+                checkedAt: Number(gate?.checkedAt) || 0,
+                summary: redactPersistedText(gate?.summary || '').slice(0, 360)
+              }
+            ])),
+            history: (Array.isArray(update.review.history) ? update.review.history : []).slice(-40).map((entry) => ({
+              gate: String(entry.gate || '').slice(0, 32),
+              status: String(entry.status || '').slice(0, 24),
+              checkedAt: Number(entry.checkedAt) || 0
+            }))
+          };
         }
         const touched = (Array.isArray(update.changes) ? update.changes : [])
           .map((change) => String(change.path || ''))
@@ -1141,11 +1543,16 @@ export default {
       const cleanText = redactSecrets(String(text || '').trim()).slice(0, 500);
       if (!cleanText) return null;
       const board = getNoticeBoard();
-      const sig = noticeSig(cleanText);
-      const existing = board.find((e) => e.sig === sig);
+      const textSig = noticeSig(cleanText);
+      const sig = `${cleanType}:${textSig}`;
+      const existing = board.find((e) =>
+        e.sig === sig || (e.type === cleanType && e.sig === textSig)
+      );
       if (existing) {
         existing.ts = Date.now();
         existing.count = (existing.count || 1) + 1;
+        existing.sig = sig;
+        persist();
         renderNoticeBoard();
         return existing;
       }
@@ -2129,7 +2536,7 @@ export default {
       { type: 'function', function: { name: 'get_preview_errors', description: 'Read live HTML preview runtime errors.', parameters: { type: 'object', properties: {} } } },
       { type: 'function', function: { name: 'get_notice_board', description: 'Read the shared Notice Board digest (decisions, contracts, warnings, discoveries, bug fixes).', parameters: { type: 'object', properties: {} } } },
       { type: 'function', function: { name: 'update_notice_board', description: 'Post a durable note (architectural decision, API contract, gotcha, bug fix) to the shared Notice Board used by all agents and the user.', parameters: { type: 'object', properties: { kind: { type: 'string', enum: ['DECISION', 'CONTRACT', 'WARNING', 'DISCOVERY', 'BUG_FIX'] }, text: { type: 'string' }, pinned: { type: 'boolean' } }, required: ['kind', 'text'] } } },
-      { type: 'function', function: { name: 'manage_task_list', description: 'Add or update tasks on the deterministic task board (state machine: pending -> running -> verifying -> done | failed | blocked).', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['add', 'update', 'complete', 'fail', 'block', 'reopen'] }, taskId: { type: 'string' }, title: { type: 'string' }, phase: { type: 'string', enum: ['research', 'skeleton', 'module', 'integration', 'verify', 'polish'] }, files: { type: 'array', items: { type: 'string' } }, dependsOn: { type: 'array', items: { type: 'string' } }, acceptanceCriteria: { type: 'string' }, note: { type: 'string' } }, required: ['action'] } } },
+      { type: 'function', function: { name: 'manage_task_list', description: 'Add or update tasks on the shared, dependency-validated project board. Completion is accepted only through the task engine after verification.', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['add', 'update', 'complete', 'fail', 'block', 'reopen'] }, taskId: { type: 'string' }, title: { type: 'string' }, phase: { type: 'string', enum: ['discovery', 'research', 'design', 'foundation', 'skeleton', 'setup', 'implementation', 'module', 'detail', 'integration', 'verification', 'verify', 'review', 'delivery', 'polish'] }, stage: { type: 'string', enum: ['discovery', 'design', 'foundation', 'implementation', 'integration', 'verification', 'review', 'delivery'] }, priority: { type: 'integer', minimum: 0, maximum: 100 }, reviewGate: { type: 'boolean' }, files: { type: 'array', items: { type: 'string' } }, dependsOn: { type: 'array', items: { type: 'string' } }, acceptanceCriteria: { type: 'string' }, note: { type: 'string' } }, required: ['action'] } } },
       {
         type: 'function',
         function: {
@@ -2483,69 +2890,67 @@ export default {
           const dec = new TextDecoder();
           let buf = '';
           let fullText = '';
-          try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buf += dec.decode(value, { stream: true });
-            const lines = buf.split(/\r?\n/);
-            buf = lines.pop() || '';
-            for (const line of lines) {
-              if (!line.startsWith('data:')) continue;
-              const payload = line.slice(5).trim();
-              if (!payload || payload === '[DONE]') continue;
-              try {
-                const j = JSON.parse(payload);
-                if (m.protocol === 'gemini-generateContent') {
-                  const cand = j?.candidates?.[0];
-                  const parts = cand?.content?.parts || [];
-                  const chunk = parts.filter((p) => !p.thought).map((p) => p.text || '').join('');
-                  if (chunk) {
-                    fullText += chunk;
-                    opts.onToken?.(fullText, chunk);
-                  }
-                  const fcParts = parts.filter((p) => p.functionCall);
-                  if (fcParts.length) {
-                    if (!result.toolCalls) result.toolCalls = [];
-                    for (const p of fcParts) {
-                      result.toolCalls.push({
-                        id: `gc_${result.toolCalls.length}_${p.functionCall.name}`,
-                        name: p.functionCall.name,
-                        args: p.functionCall.args || {},
-                        thoughtSignature: p.thoughtSignature || p.thought_signature || undefined
-                      });
-                    }
-                  }
-                  if (cand?.finishReason === 'MAX_TOKENS') result.truncated = true;
-                  if (j.usageMetadata) {
-                    result.usage = {
-                      prompt: j.usageMetadata.promptTokenCount || 0,
-                      completion: j.usageMetadata.candidatesTokenCount || 0,
-                      total: j.usageMetadata.totalTokenCount || 0
-                    };
-                  }
-                } else {
-                  const ch = j?.choices?.[0];
-                  const delta = ch?.delta?.content || '';
-                  if (delta) {
-                    fullText += delta;
-                    opts.onToken?.(fullText, delta);
-                  }
-                  if (ch?.finish_reason === 'length') result.truncated = true;
-                  if (j.usage) {
-                    result.usage = {
-                      prompt: j.usage.prompt_tokens || 0,
-                      completion: j.usage.completion_tokens || 0,
-                      total: j.usage.total_tokens || 0
-                    };
-                  }
+          const processSsePayload = (payload) => {
+            if (!payload || payload === '[DONE]') return;
+            try {
+              const j = JSON.parse(payload);
+              if (m.protocol === 'gemini-generateContent') {
+                const cand = j?.candidates?.[0];
+                const parts = cand?.content?.parts || [];
+                const chunk = parts.filter((p) => !p.thought).map((p) => p.text || '').join('');
+                if (chunk) {
+                  fullText += chunk;
+                  opts.onToken?.(fullText, chunk);
                 }
-              } catch {
-                /* ignore malformed SSE chunk */
+                const fcParts = parts.filter((p) => p.functionCall);
+                for (const p of fcParts) {
+                  result.toolCalls.push({
+                    id: `gc_${result.toolCalls.length}_${p.functionCall.name}`,
+                    name: p.functionCall.name,
+                    args: p.functionCall.args || {},
+                    thoughtSignature: p.thoughtSignature || p.thought_signature || undefined
+                  });
+                }
+                if (cand?.finishReason === 'MAX_TOKENS') result.truncated = true;
+                if (j.usageMetadata) {
+                  result.usage = {
+                    prompt: j.usageMetadata.promptTokenCount || 0,
+                    completion: j.usageMetadata.candidatesTokenCount || 0,
+                    total: j.usageMetadata.totalTokenCount || 0
+                  };
+                }
+              } else {
+                const ch = j?.choices?.[0];
+                const delta = ch?.delta?.content || '';
+                if (delta) {
+                  fullText += delta;
+                  opts.onToken?.(fullText, delta);
+                }
+                if (ch?.finish_reason === 'length') result.truncated = true;
+                if (j.usage) {
+                  result.usage = {
+                    prompt: j.usage.prompt_tokens || 0,
+                    completion: j.usage.completion_tokens || 0,
+                    total: j.usage.total_tokens || 0
+                  };
+                }
               }
+            } catch {
+              /* Ignore malformed SSE events. */
             }
-          }
-          result.text = fullText;
+          };
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buf += dec.decode(value, { stream: true });
+              const parsed = extractCopilotSseData(buf);
+              buf = parsed.remainder;
+              parsed.data.forEach(processSsePayload);
+            }
+            const trailing = extractCopilotSseData(buf + dec.decode(), true);
+            trailing.data.forEach(processSsePayload);
+            result.text = fullText;
           } finally {
             reader.cancel().catch(() => {});
           }
@@ -3979,6 +4384,8 @@ ${noticeDigest}
     };
 
     const undoChange = async (chg) => {
+      chg.path = normalizeCopilotPath(chg.path);
+      if (chg.type === 'rename') chg.oldPath = normalizeCopilotPath(chg.oldPath);
       if (chg.type === 'create' && !chg.beforeContent) {
         if (await ctx.fs.exists(chg.path)) await ctx.fs.delete(chg.path);
       } else if (chg.type === 'rename') {
@@ -3995,7 +4402,10 @@ ${noticeDigest}
       const sess = activeSession();
       const cpIdx = sess.checkpoints.findIndex((c) => c.turnId === turnId);
       if (cpIdx >= 0) {
-        const toUndo = sess.checkpoints.slice(cpIdx).reverse();
+        const toUndo = sess.checkpoints.slice(cpIdx).reverse().map((cp) => ({
+          ...cp,
+          entries: cp.entries.map(normalizeCopilotCheckpointEntry)
+        }));
         for (const cp of toUndo) {
           for (const e of [...cp.entries].reverse()) {
             if (e.type === 'rename') {
@@ -4020,9 +4430,11 @@ ${noticeDigest}
 
     const undoLastTurn = async () => {
       const sess = activeSession();
-      const cp = sess.checkpoints.pop();
+      const cp = sess.checkpoints[sess.checkpoints.length - 1];
       if (!cp) return;
-      for (const e of [...cp.entries].reverse()) {
+      const entries = cp.entries.map(normalizeCopilotCheckpointEntry).reverse();
+      sess.checkpoints.pop();
+      for (const e of entries) {
         if (e.type === 'rename') {
           if (await ctx.fs.exists(e.newPath)) await ctx.fs.rename(e.newPath, e.oldPath);
         } else if (e.prev === null) {
@@ -4083,7 +4495,7 @@ ${noticeDigest}
         if (kv.title || kv.details) {
           const files = (kv.files || '').split(',').map((s) => s.trim()).filter((s) => s && s.toLowerCase() !== 'none');
           const deps = (kv.depends || kv.dependson || '').split(',').map((s) => s.trim()).filter((s) => s && s.toLowerCase() !== 'none');
-          tasks.push({
+          tasks.push(normalizeCopilotTask({
             id: kv.id || `T${tasks.length + 1}`,
             phase: (kv.phase || 'module').toLowerCase(),
             title: kv.title || `Task ${tasks.length + 1}`,
@@ -4091,9 +4503,12 @@ ${noticeDigest}
             dependsOn: deps,
             instructions: kv.details || kv.instructions || kv.title || '',
             acceptanceCriteria: kv.acceptance || kv.acceptancecriteria || '',
+            stage: kv.stage || '',
+            priority: kv.priority,
+            reviewGate: kv.review_gate === undefined ? undefined : /^(?:true|yes|1)$/i.test(kv.review_gate),
             tier: kv.tier || '',
             status: 'pending'
-          });
+          }, tasks.length));
         }
       }
       if (tasks.length) return { blueprint, tasks };
@@ -4105,7 +4520,7 @@ ${noticeDigest}
           if (Array.isArray(arr) && arr.length) {
             return {
               blueprint,
-              tasks: arr.map((t, i) => ({
+              tasks: arr.map((t, i) => normalizeCopilotTask({
                 id: String(t.id || `T${i + 1}`),
                 phase: String(t.phase || 'module').toLowerCase(),
                 title: String(t.title || `Task ${i + 1}`),
@@ -4113,9 +4528,12 @@ ${noticeDigest}
                 dependsOn: Array.isArray(t.dependsOn) ? t.dependsOn.map(String) : [],
                 instructions: String(t.instructions || t.title || ''),
                 acceptanceCriteria: String(t.acceptanceCriteria || ''),
+                stage: String(t.stage || ''),
+                priority: t.priority,
+                reviewGate: t.reviewGate,
                 tier: String(t.tier || ''),
                 status: 'pending'
-              }))
+              }, i))
             };
           }
         } catch {
@@ -4129,23 +4547,31 @@ ${noticeDigest}
        9A. Task List State Machine, Deterministic Verifier & Unified Tool Executor
        ======================================================================
        Tasks transition pending -> running -> verifying -> done | failed | blocked
-       (failed/blocked can reopen to pending). Every transition is guarded and
+       (an exhausted pending task can fail; failed/blocked can reopen to pending).
+       Every transition is guarded and
        telemetry-logged; executeAgentTool is the single deterministic dispatcher
        shared by the native tool-calling loop AND the <<<AURELIA_TOOL>>> tag
        fallback, returning structured results (errors included) so models
        self-correct mid-loop without restarting. */
-    const TASK_TRANSITIONS = {
-      pending: ['running', 'blocked'],
-      running: ['verifying', 'failed', 'blocked'],
-      verifying: ['done', 'failed', 'running', 'blocked'],
-      done: [],
-      failed: ['pending'],
-      blocked: ['pending']
-    };
-
     const transitionTask = (task, nextStatus, note = '') => {
-      const allowed = TASK_TRANSITIONS[task.status] || [];
-      if (!allowed.includes(nextStatus)) {
+      if (nextStatus === 'done' && !hasCopilotTaskVerificationEvidence(task)) {
+        pushDbgLog({
+          kind: 'system',
+          level: 'warn',
+          service: 'task-engine',
+          keyId: 'system',
+          keyLabel: 'Task Engine',
+          model: 'deterministic',
+          role: 'VERIFY',
+          status: 'REJECTED',
+          durationMs: 0,
+          summary: `Task completion rejected without verification evidence: ${task.id}`,
+          requestPreview: task.title,
+          responsePreview: 'A task must pass deterministic verification before it can be marked done.'
+        });
+        return false;
+      }
+      if (!canCopilotTaskTransition(task.status, nextStatus)) {
         pushDbgLog({
           kind: 'system',
           level: 'warn',
@@ -4170,14 +4596,19 @@ ${noticeDigest}
       return true;
     };
 
-    const makeBoardTask = ({ id, title, phase, files, dependsOn, acceptanceCriteria, instructions, tier }) => ({
-      id: String(id || `T${Date.now() % 10000}`),
-      phase: String(phase || 'module').toLowerCase(),
-      title: String(title || 'Untitled task'),
-      files: Array.isArray(files) ? files.map(String) : [],
-      dependsOn: Array.isArray(dependsOn) ? dependsOn.map(String) : [],
-      instructions: String(instructions || title || ''),
-      acceptanceCriteria: String(acceptanceCriteria || ''),
+    const makeBoardTask = ({ id, title, phase, files, dependsOn, acceptanceCriteria, instructions, tier, stage, priority, reviewGate }) => ({
+      ...normalizeCopilotTask({
+        id: id || `T${Date.now() % 10000}`,
+        title: title || 'Untitled task',
+        phase: phase || 'module',
+        files,
+        dependsOn,
+        acceptanceCriteria,
+        instructions,
+        stage,
+        priority,
+        reviewGate
+      }),
       status: 'pending',
       tier: String(tier || ''),
       attempts: 0,
@@ -4337,7 +4768,8 @@ ${noticeDigest}
             const kind = NOTICE_TYPES.includes(kindRaw) ? kindRaw : 'DISCOVERY';
             const text = String(t.text || '').slice(0, 400);
             if (!text.trim()) return { ok: false, text: 'ERROR: update_notice_board requires non-empty TEXT.' };
-            postNotice(kind, text, { source: 'ai', pinned: Boolean(t.pinned) });
+            const posted = postNotice(kind, text, { source: 'ai', pinned: Boolean(t.pinned) });
+            if (!posted) return { ok: false, text: 'ERROR: the Notice Board is disabled; the note was not saved.' };
             return { ok: true, text: `Posted ${kind} to the shared Notice Board.` };
           }
           case 'get_notice_board': {
@@ -4348,17 +4780,31 @@ ${noticeDigest}
             const list = api.tasks || [];
             const action = String(t.action || '').toLowerCase();
             if (action === 'add') {
+              if (list.length >= COPILOT_MAX_PROJECT_TASKS) {
+                return { ok: false, text: `ERROR: task board reached its ${COPILOT_MAX_PROJECT_TASKS}-task persistence limit; do not add untracked work.` };
+              }
               const nt = makeBoardTask({
                 id: t.taskId,
                 title: t.title,
                 phase: t.phase,
+                stage: t.stage,
+                priority: t.priority,
+                reviewGate: t.reviewGate,
                 files: t.files,
                 dependsOn: t.dependsOn,
                 acceptanceCriteria: t.acceptanceCriteria,
                 instructions: t.note || t.title,
                 tier: t.tier
               });
+              const issues = validateCopilotTaskMutation(list, nt);
+              if (issues.length) return { ok: false, text: `ERROR: task was not added because the task graph is invalid: ${issues.slice(0, 5).join(' ')}` };
               list.push(nt);
+              scheduleProjectRunCheckpoint();
+              try {
+                await updateProjectMemory({ tasks: list, review: activeProjectRun?.review });
+              } catch (error) {
+                msg.refs.push(`Private project memory update failed: ${redactSecrets(String(error?.message || error)).slice(0, 180)}`);
+              }
               renderMessages();
               return { ok: true, text: `Task ${nt.id} added as pending. Board: ${list.map((x) => `${x.id}[${x.status}]`).join(', ')}` };
             }
@@ -4367,23 +4813,89 @@ ${noticeDigest}
               return { ok: false, text: `ERROR: unknown taskId "${t.taskId}". Known ids: ${list.map((x) => x.id).join(', ') || '(none)'}` };
             }
             if (action === 'update') {
-              if (t.title) task.title = String(t.title);
-              if (t.phase) task.phase = String(t.phase).toLowerCase();
-              if (Array.isArray(t.files)) task.files = t.files.map(String);
-              if (Array.isArray(t.dependsOn)) task.dependsOn = t.dependsOn.map(String);
-              if (t.acceptanceCriteria) task.acceptanceCriteria = String(t.acceptanceCriteria);
-              if (t.note) task.instructions = String(t.note);
+              if (['running', 'verifying'].includes(task.status)) {
+                return { ok: false, text: `ERROR: task ${task.id} cannot be re-scoped while it is ${task.status}; add a follow-up task instead.` };
+              }
+              const candidate = normalizeCopilotTask({
+                ...task,
+                title: t.title || task.title,
+                phase: t.phase || task.phase,
+                stage: t.stage || task.stage,
+                priority: t.priority === undefined ? task.priority : t.priority,
+                reviewGate: t.reviewGate === undefined ? task.reviewGate : t.reviewGate,
+                files: Array.isArray(t.files) ? t.files.map(String) : task.files,
+                dependsOn: Array.isArray(t.dependsOn) ? t.dependsOn.map(String) : task.dependsOn,
+                acceptanceCriteria: t.acceptanceCriteria || task.acceptanceCriteria,
+                instructions: t.note || task.instructions
+              });
+              const issues = validateCopilotTaskMutation(list, candidate, task.id);
+              if (issues.length) return { ok: false, text: `ERROR: task was not updated because the task graph is invalid: ${issues.slice(0, 5).join(' ')}` };
+              const changed = ['title', 'phase', 'stage', 'priority', 'reviewGate', 'files', 'dependsOn', 'acceptanceCriteria', 'instructions']
+                .some((key) => JSON.stringify(candidate[key]) !== JSON.stringify(task[key]));
+              const activeDependents = changed ? getCopilotActiveTaskDependents(list, task.id) : [];
+              if (activeDependents.length) {
+                return {
+                  ok: false,
+                  text: `ERROR: task ${task.id} cannot be changed while dependent task(s) are active: ${activeDependents.join(', ')}. Wait for them to finish or stop them first.`
+                };
+              }
+              if (changed && task.status === 'done') {
+                candidate.status = 'pending';
+                candidate.note = 'Reopened because its scope or acceptance criteria changed.';
+                delete candidate.fileDigests;
+                delete candidate.verification;
+                delete candidate.verifiedAt;
+              }
+              const nextTasks = list.map((item) => item.id === task.id ? candidate : item);
+              const updated = changed ? reopenCopilotTaskDependents(nextTasks, task.id) : nextTasks;
+              list.splice(0, list.length, ...updated);
+              scheduleProjectRunCheckpoint();
+              try {
+                await updateProjectMemory({ tasks: list, review: activeProjectRun?.review });
+              } catch (error) {
+                msg.refs.push(`Private project memory update failed: ${redactSecrets(String(error?.message || error)).slice(0, 180)}`);
+              }
               renderMessages();
-              return { ok: true, text: `Task ${task.id} updated.` };
+              const reopened = updated.filter((item) => item.status === 'pending').map((item) => item.id);
+              return { ok: true, text: `Task ${task.id} updated${reopened.length ? `; revalidation required for ${reopened.join(', ')}` : ''}.` };
             }
             const map = { complete: 'done', fail: 'failed', block: 'blocked', reopen: 'pending' };
             const next = map[action];
             if (!next) {
               return { ok: false, text: `ERROR: unknown manage_task_list action "${action}". Use add | update | complete | fail | block | reopen.` };
             }
+            if (next === 'done') {
+              return { ok: false, text: 'ERROR: completion is controlled by the task engine and only allowed after file and workspace verification pass.' };
+            }
+            if (next === 'pending') {
+              const activeDependents = getCopilotActiveTaskDependents(list, task.id);
+              if (activeDependents.length) {
+                return {
+                  ok: false,
+                  text: `ERROR: task ${task.id} cannot be reopened while dependent task(s) are active: ${activeDependents.join(', ')}. Wait for them to finish or stop them first.`
+                };
+              }
+            }
             const okT = transitionTask(task, next, String(t.note || ''));
+            let reopenedDependents = [];
+            if (okT && next === 'pending') {
+              delete task.fileDigests;
+              delete task.verification;
+              delete task.verifiedAt;
+              const priorStatuses = list.map((item) => item.status);
+              const updated = reopenCopilotTaskDependents(list, task.id);
+              reopenedDependents = updated
+                .filter((item, index) => priorStatuses[index] === 'done' && item.status === 'pending')
+                .map((item) => item.id);
+              list.splice(0, list.length, ...updated);
+            }
             renderMessages();
-            return { ok: okT, text: okT ? `Task ${task.id} -> ${next}.` : `ERROR: invalid transition ${task.status} -> ${next} for task ${task.id}.` };
+            return {
+              ok: okT,
+              text: okT
+                ? `Task ${task.id} -> ${next}.${reopenedDependents.length ? ` Reopened dependent task(s): ${reopenedDependents.join(', ')}.` : ''}`
+                : `ERROR: invalid transition ${task.status} -> ${next} for task ${task.id}.`
+            };
           }
           case 'run_workspace_check': {
             const check = String(t.check || '').toLowerCase();
@@ -4532,6 +5044,7 @@ ${noticeDigest}
       taskId = '',
       targetFiles = [],
       requireWrites = false,
+      requireReview = false,
       allowWrites = true,
       strictTargetFiles = false,
       goal,
@@ -4557,6 +5070,7 @@ ${noticeDigest}
       const sys = buildWorkerSystemPrompt(mode, rules, approach, noticeDigest);
       const digest = [];
       const recentObs = [];
+      let reviewPassed = false;
       const readFiles = new Set([...targetFiles.filter(Boolean), ...depFiles.filter(Boolean)]);
       const validateWritePath = createCopilotWritePathGuard(targetFiles, strictTargetFiles);
       const stagedFiles = new Map();
@@ -4677,7 +5191,7 @@ ${noticeDigest}
         return (
           `${historyText ? `RECENT CONVERSATION:\n${historyText}\n\n` : ''}` +
           `PROJECT GOAL:\n${goal}\n\n` +
-          `${memoryDigest ? `PRIVATE PROJECT MEMORY (compact progress notes and import graph; verify against current files):\n${memoryDigest}\n\n` : ''}` +
+          `${memoryDigest ? `PRIVATE PROJECT MEMORY (compact progress, task dependency graph, review gates, and import graph; verify against current files):\n${memoryDigest}\n\n` : ''}` +
           `${blueprint ? `ARCHITECTURAL BLUEPRINT & INTERFACE CONTRACT:\n${blueprint}\n\n` : ''}` +
           `ASSIGNED TASK:\n${taskPrompt}\n\n` +
           `LIVE REPO MAP (EXPORTS / IMPORTS / DOM IDS):\n${repoMap}\n\n` +
@@ -4785,7 +5299,7 @@ ${noticeDigest}
                   args = {};
                 }
               }
-              const res = await executeAgentTool({ tool: tc.name, ...args }, api);
+              const res = await executeAgentTool({ ...args, tool: tc.name }, api);
               if (res.ref) msg.refs.push(res.ref);
               conversation.push({
                 role: 'tool',
@@ -4814,7 +5328,7 @@ ${noticeDigest}
           const userPrompt =
             `${historyText ? `RECENT CONVERSATION:\n${historyText}\n\n` : ''}` +
             `PROJECT GOAL:\n${goal}\n\n` +
-            `${memoryDigest ? `PRIVATE PROJECT MEMORY (compact progress notes and import graph; verify against current files):\n${memoryDigest}\n\n` : ''}` +
+            `${memoryDigest ? `PRIVATE PROJECT MEMORY (compact progress, task dependency graph, review gates, and import graph; verify against current files):\n${memoryDigest}\n\n` : ''}` +
             `${blueprint ? `ARCHITECTURAL BLUEPRINT & INTERFACE CONTRACT:\n${blueprint}\n\n` : ''}` +
             `ASSIGNED TASK:\n${taskPrompt}\n\n` +
             `LIVE REPO MAP (EXPORTS / IMPORTS / DOM IDS):\n${repoMap}\n\n` +
@@ -4926,7 +5440,7 @@ ${noticeDigest}
         const readMore = parsed.tools.some((t) => ['list_files', 'search_files', 'semantic_search', 'find_references', 'get_outline', 'read_lines', 'get_preview_errors'].includes(t.tool)) && !parsed.reply && !localChanges.length;
         if (hasErr || readMore) continue;
 
-        if (state.config.enableReviewer && localChanges.length && !reviewed) {
+        if ((state.config.enableReviewer || requireReview) && localChanges.length && !reviewed) {
           reviewed = true;
           const exclude = state.models.length > 1 && coderModel ? [`${coderModel.serviceId}::${coderModel.modelId}`] : [];
           const diffText = localChanges.map((c) => `FILE: ${c.path}\n${c.lines.map((d) => d.text).join('\n')}`).join('\n\n');
@@ -4935,8 +5449,8 @@ ${noticeDigest}
               role: 'reviewer',
               roleLabel: 'Reviewer',
               excludeIds: exclude,
-              sysPrompt: 'Review code diffs for contract compliance, completeness, zero placeholders, and edge cases. Start with VERDICT: APPROVE or VERDICT: CRITIQUE followed by concise actionable notes.',
-              userPrompt: `TASK: ${taskTitle}\nGOAL: ${goal}\n\n${blueprint ? `CONTRACT:\n${blueprint.slice(0, 1800)}\n\n` : ''}NOTICE BOARD:\n${noticeDigest || '(empty)'}\n\nCHANGES:\n${diffText}`,
+              sysPrompt: 'Review the exact code diff against the task acceptance criteria and project contracts. Check correctness, completeness, edge cases, and regressions. Start with VERDICT: APPROVE or VERDICT: CRITIQUE followed by concise actionable notes.',
+              userPrompt: `TASK: ${taskTitle}\nACCEPTANCE CRITERIA:\n${taskPrompt.slice(0, 1200)}\n\nGOAL: ${goal}\n\n${blueprint ? `CONTRACT:\n${blueprint.slice(0, 1800)}\n\n` : ''}NOTICE BOARD:\n${noticeDigest || '(empty)'}\n\nCHANGES:\n${diffText}`,
               maxTokens: 1200
             });
             msg.critiques.push({
@@ -4945,12 +5459,20 @@ ${noticeDigest}
               text: rev.text.trim()
             });
             renderMessages();
-            if (/VERDICT:\s*CRITIQUE/i.test(rev.text) && !/VERDICT:\s*APPROVE/i.test(rev.text) && step < maxSteps) {
-              recentObs.push(`REVIEWER CRITIQUE (fix these issues before finishing):\n${rev.text.trim().slice(0, 1800)}`);
-              continue;
+            const critique = /VERDICT:\s*CRITIQUE/i.test(rev.text) && !/VERDICT:\s*APPROVE/i.test(rev.text);
+            const approve = /VERDICT:\s*APPROVE/i.test(rev.text) && !critique;
+            if (critique) {
+              if (step < maxSteps) {
+                if (requireReview) reviewed = false;
+                recentObs.push(`REVIEWER CRITIQUE (fix these issues before finishing):\n${rev.text.trim().slice(0, 1800)}`);
+                continue;
+              }
+              if (requireReview) throw new Error(`Required reviewer found unresolved issues: ${rev.text.trim().slice(0, 500)}`);
             }
-          } catch {
-            /* continue if no second reviewer available */
+            if (requireReview && !approve) throw new Error('Required reviewer did not return an explicit APPROVE verdict.');
+            if (approve) reviewPassed = true;
+          } catch (error) {
+            if (requireReview) throw new Error(`Required task review failed: ${String(error?.message || error).slice(0, 360)}`);
           }
         }
 
@@ -4991,7 +5513,7 @@ ${noticeDigest}
         msg.changes.push(c);
       }
       renderChangesDock();
-      return { reply: finalReply, model: coderModel, changes: localChanges };
+      return { reply: finalReply, model: coderModel, changes: localChanges, reviewPassed };
     };
 
     const runBoardOfExperts = async (goal, repoMap, context, rules, msg, approach = PROJECT_APPROACHES['vscode-copilot']) => {
@@ -5028,9 +5550,19 @@ ${approach?.plannerProtocol || ''}`;
         )
       );
 
-      const validProposals = pmProposals
-        .filter((r) => r.status === 'fulfilled')
-        .map((r, i) => `PM ${i + 1} (${r.value.model.serviceId}):\n${r.value.text}`);
+      const unavailableProposals = pmProposals.flatMap((result, index) =>
+        result.status === 'rejected'
+          ? [`PM ${index + 1}: ${redactSecrets(String(result.reason?.message || result.reason || 'Unknown planner error')).slice(0, 180)}`]
+          : []
+      );
+      if (unavailableProposals.length) {
+        msg.refs.push(`Board PM proposals unavailable: ${unavailableProposals.join('; ')}`);
+      }
+      const validProposals = pmProposals.flatMap((result, index) =>
+        result.status === 'fulfilled'
+          ? [`PM ${index + 1} (${result.value.model.serviceId}):\n${result.value.text}`]
+          : []
+      );
 
       if (!validProposals.length) throw new Error('Board of Experts could not reach any service.');
       msg.notes.push(`Board Proposals (${validProposals.length} service PMs):\n` + validProposals.join('\n\n---\n\n'));
@@ -5044,7 +5576,7 @@ ${approach?.plannerProtocol || ''}`;
    - A "## File List" section with every required project file, one path per line and a short purpose
    - Exact exported symbols & signatures per JS file
    - Exact HTML element IDs & CSS variables/classes so every file wires together 100% accurately.
-2. Ordered, non-overlapping <<<AURELIA_TASK>>> blocks from SKELETON UP. Every listed file must be assigned to exactly one 1-file task. Include ACCEPTANCE criteria per task:
+2. Ordered, non-overlapping <<<AURELIA_TASK>>> blocks from discovery/design through implementation, integration, verification, review and delivery as the project actually needs. Every listed file must be assigned to exactly one 1-file task. Give each task a useful dependency, explicit acceptance criteria, a stage, and priority from 0 (normal) to 100 (urgent). Make review checkpoints risk-based; every changed file task receives a reviewer gate:
 
 <<<AURELIA_BLUEPRINT>>>
 ...concise interface & DOM ID contract...
@@ -5053,6 +5585,9 @@ ${approach?.plannerProtocol || ''}`;
 <<<AURELIA_TASK>>>
 ID: T1
 PHASE: skeleton
+STAGE: foundation
+PRIORITY: 70
+REVIEW_GATE: true
 TITLE: Create index.html entry shell
 FILES: index.html
 DEPENDS: none
@@ -5134,6 +5669,9 @@ DETAILS: Build complete HTML5 shell linking styles/main.css and src/main.js with
         msg.blueprint = blueprint;
         postNotice('CONTRACT', `Blueprint contract: ${blueprint.slice(0, 400)}`, { source: 'board-of-experts' });
       }
+      if (tasks.length > COPILOT_MAX_PROJECT_TASKS) {
+        throw new Error(`The generated task plan exceeds the ${COPILOT_MAX_PROJECT_TASKS}-task persistence limit. Narrow or stage the project scope.`);
+      }
       try {
         await updateProjectMemory({ goal, blueprint, tasks, refreshGraph: true });
       } catch (memoryError) {
@@ -5145,6 +5683,14 @@ DETAILS: Build complete HTML5 shell linking styles/main.css and src/main.js with
     const runPmOversightReview = async (goal, tasks, blueprint, sharedWritten, approach = PROJECT_APPROACHES['vscode-copilot']) => {
       const repoMap = await buildRepoMap(sharedWritten);
       const wiring = await verifyProjectWiring(sharedWritten);
+      const usedTaskIds = new Set(tasks.map((task) => String(task.id || '')));
+      const uniqueTaskId = (base) => {
+        let id = String(base);
+        let suffix = 1;
+        while (usedTaskIds.has(id)) id = `${base}_${suffix++}`;
+        usedTaskIds.add(id);
+        return id;
+      };
 
       const blockingWiringIssues = [
         ...wiring.syntaxErrors.map((e) => `SYNTAX ERROR in ${e.path}: ${e.error}`),
@@ -5161,7 +5707,13 @@ DETAILS: Build complete HTML5 shell linking styles/main.css and src/main.js with
       ];
       const wiringIssues = [...blockingWiringIssues, ...advisoryWiringIssues];
 
+      updateProjectReviewGate(
+        'integration',
+        hasCopilotBlockingWiringIssues(wiring) ? 'needs_attention' : 'passed',
+        blockingWiringIssues.slice(0, 4).join('; ') || 'No deterministic cross-file wiring blockers.'
+      );
       if (hasCopilotBlockingWiringIssues(wiring)) {
+        updateProjectReviewGate('projectReview', 'follow_up', 'Integration findings require targeted repair tasks.');
         const wNotice = wiringNoticeText(wiring);
         if (wNotice) postNotice('WARNING', `Cross-file wiring: ${wNotice}`, { source: 'verifyProjectWiring' });
         const fixTasks = [];
@@ -5170,7 +5722,7 @@ DETAILS: Build complete HTML5 shell linking styles/main.css and src/main.js with
         let idx = 1;
         for (const target of brokenTargets) {
           fixTasks.push({
-            id: `T_WIRING_${offset + idx++}`,
+            id: uniqueTaskId(`T_WIRING_${offset + idx++}`),
             phase: 'detail',
             title: `Create missing referenced file ${target}`,
             files: [target],
@@ -5191,7 +5743,7 @@ DETAILS: Build complete HTML5 shell linking styles/main.css and src/main.js with
           if (brokenTargets.has(f)) continue;
           const fileIssues = blockingWiringIssues.filter((w) => w.includes(f));
           fixTasks.push({
-            id: `T_FIX_${offset + idx++}`,
+            id: uniqueTaskId(`T_FIX_${offset + idx++}`),
             phase: 'detail',
             title: `Fix wiring & syntax in ${f}`,
             files: [f],
@@ -5209,24 +5761,40 @@ DETAILS: Build complete HTML5 shell linking styles/main.css and src/main.js with
         sysPrompt: `You are the Board of Project Managers overseeing ongoing build progress.
 Inspect the LIVE REPO MAP against the Goal, Blueprint, and Task History.
 - Treat every task status other than "done" as incomplete; never report BOARD_STATUS: COMPLETE while any task is pending, running, failed, or blocked.
+- Treat a "done" task without explicit passing verification evidence as incomplete.
 - For failed tasks, diagnose the recorded attempt errors and identify a targeted correction; do not merely restate the original task.
 - Circular-import and orphaned-file findings are heuristic advisories, not proven defects; propose work for them only when the project goal and source context confirm a real issue.
-- If EVERYTHING required by the user goal is genuinely built, wired, and complete and every task is done, output ONLY: BOARD_STATUS: COMPLETE
+- If EVERYTHING required by the user goal is genuinely built, wired, and complete and every task has passing verification evidence, output ONLY: BOARD_STATUS: COMPLETE
 - If ANY modules, files, or failed tasks still need work, output new 1-file <<<AURELIA_TASK>>> blocks for them!
 ${approach?.oversightProtocol || ''}`,
         userPrompt: `GOAL:\n${goal}\n\n${blueprint ? `BLUEPRINT:\n${blueprint.slice(0, 2000)}\n\n` : ''}TASK HISTORY:\n${tasks.map((t) => {
           const failures = (t.failureHistory || []).map((reason, index) => `attempt ${index + 1}: ${reason}`).join(' | ');
-          return `${t.id} [${t.status}; ${t.attempts || 0}/${TASK_MAX_ATTEMPTS} attempts] ${t.title} (${(t.files || []).join(',')})${t.note ? ` — ${t.note}` : ''}${failures ? `; failures: ${failures}` : ''}`;
+          const verification = t.verification?.status === 'pass' ? `; verified: ${(t.verification.checks || []).join(',')}` : '; no passing verification evidence';
+          return `${t.id} [${t.status}; ${t.stage || t.phase}; priority ${t.priority ?? 50}; ${t.attempts || 0}/${TASK_MAX_ATTEMPTS} attempts] ${t.title} (${(t.files || []).join(',')})\n  ACCEPTANCE: ${t.acceptanceCriteria || '(missing)'}${verification}${t.note ? `\n  NOTE: ${t.note}` : ''}${failures ? `\n  FAILURES: ${failures}` : ''}`;
         }).join('\n')}\n\nDETERMINISTIC WIRING FINDINGS:\n${wiringIssues.join('\n') || 'No wiring findings.'}\n\nLIVE REPO MAP:\n${repoMap}`,
         maxTokens: 2400
       });
 
-      if (/BOARD_STATUS:\s*COMPLETE/i.test(pmReview.text)) return [];
+      const claimsComplete = /BOARD_STATUS:\s*COMPLETE/i.test(pmReview.text);
+      const allTasksDone = tasks.every((task) => task.status === 'done' && hasCopilotTaskVerificationEvidence(task));
+      const wiringClear = !hasCopilotBlockingWiringIssues(wiring);
+      if (claimsComplete && allTasksDone && wiringClear) {
+        updateProjectReviewGate('projectReview', 'passed', 'Final project review confirmed all tasks, contracts, and deterministic wiring checks.');
+        return [];
+      }
+      if (claimsComplete) {
+        updateProjectReviewGate('projectReview', 'needs_attention', 'Reviewer claimed completion while task or wiring evidence remains incomplete.');
+      }
       const parsed = parseBoardSynthesis(pmReview.text);
+      if (parsed.tasks.length) {
+        updateProjectReviewGate('projectReview', 'follow_up', `${parsed.tasks.length} follow-up task(s) identified by project review.`);
+      } else if (!claimsComplete) {
+        updateProjectReviewGate('projectReview', 'needs_attention', 'Project review did not provide a completion decision or actionable follow-up tasks.');
+      }
       const offset = tasks.length;
       return splitMultiFileTasks(parsed.tasks.map((t, i) => ({
         ...t,
-        id: `T${offset + i + 1}`,
+        id: uniqueTaskId(`T_REVIEW_${offset + i + 1}`),
         dependsOn: []
       })));
     };
@@ -5235,7 +5803,6 @@ ${approach?.oversightProtocol || ''}`,
        9B. Autonomous Live AI Tab, ES-Module Bundler & Deterministic Probe Engine
        ====================================================================== */
     let liveOverlayEl = null;
-    let liveBlobUrls = [];
     const liveState = {
       active: false,
       actionText: 'Initializing live sandbox…',
@@ -5243,13 +5810,6 @@ ${approach?.oversightProtocol || ''}`,
       probeCount: 0,
       fixesApplied: 0,
       entryHtml: null
-    };
-
-    const revokeLiveBlobs = () => {
-      for (const u of liveBlobUrls) {
-        try { URL.revokeObjectURL(u); } catch { /* ignore */ }
-      }
-      liveBlobUrls = [];
     };
 
     const pushLiveLog = (level, msg) => {
@@ -5288,7 +5848,6 @@ ${approach?.oversightProtocol || ''}`,
     };
 
     const buildLiveBundle = async (stagedMap = null) => {
-      revokeLiveBlobs();
       const allPaths = [...new Set([...ctx.fs.listPaths(), ...(stagedMap ? [...stagedMap.keys()] : [])])].filter(
         (p) => !isSensitivePath(p)
       );
@@ -5301,7 +5860,17 @@ ${approach?.oversightProtocol || ''}`,
       liveState.entryHtml = entry;
 
       const readAny = async (p) => (stagedMap?.has(p) ? stagedMap.get(p) : await ctx.fs.readFile(p));
-      const jsBlobMap = new Map();
+      const jsModuleSources = new Map();
+      const jsModuleUrls = new Map();
+      const moduleSpecifierFor = copilotLiveModuleSpecifier;
+      const moduleDataUrlFor = (path) => {
+        if (jsModuleUrls.has(path)) return jsModuleUrls.get(path);
+        const source = jsModuleSources.get(path);
+        if (typeof source !== 'string') return '';
+        const url = encodeCopilotLiveModuleDataUrl(source);
+        jsModuleUrls.set(path, url);
+        return url;
+      };
 
       const bundleCss = async (cssPath, visiting = new Set()) => {
         if (visiting.has(cssPath)) return '';
@@ -5320,19 +5889,15 @@ ${approach?.oversightProtocol || ''}`,
       };
 
       const bundleJsModule = async (jsPath, visiting = new Set()) => {
-        if (jsBlobMap.has(jsPath)) return jsBlobMap.get(jsPath);
-        if (visiting.has(jsPath)) return '';
+        if (jsModuleSources.has(jsPath) || visiting.has(jsPath)) return moduleSpecifierFor(jsPath);
         visiting.add(jsPath);
 
         let code = '';
         try { code = await readAny(jsPath); } catch { return ''; }
 
         if (/\.json$/i.test(jsPath)) {
-          const modCode = `export default ${code.trim() || '{}'};`;
-          const blobUrl = URL.createObjectURL(new Blob([modCode], { type: 'application/javascript' }));
-          liveBlobUrls.push(blobUrl);
-          jsBlobMap.set(jsPath, blobUrl);
-          return blobUrl;
+          jsModuleSources.set(jsPath, `export default ${code.trim() || '{}'};`);
+          return moduleSpecifierFor(jsPath);
         }
 
         let rewritten = code.replace(
@@ -5343,16 +5908,14 @@ ${approach?.oversightProtocol || ''}`,
         for (const m of matches) {
           const resolved = resolveAssetPath(jsPath, m[2], allPaths);
           if (resolved) {
-            const targetUrl = await bundleJsModule(resolved, visiting);
-            if (targetUrl) {
-              rewritten = rewritten.replaceAll(m[0], `${m[1]}${targetUrl}'`);
+            const targetSpecifier = await bundleJsModule(resolved, visiting);
+            if (targetSpecifier) {
+              rewritten = rewritten.replaceAll(m[0], `${m[1]}${targetSpecifier}'`);
             }
           }
         }
-        const blobUrl = URL.createObjectURL(new Blob([rewritten], { type: 'application/javascript' }));
-        liveBlobUrls.push(blobUrl);
-        jsBlobMap.set(jsPath, blobUrl);
-        return blobUrl;
+        jsModuleSources.set(jsPath, rewritten);
+        return moduleSpecifierFor(jsPath);
       };
 
       let html = await readAny(entry);
@@ -5367,7 +5930,7 @@ ${approach?.oversightProtocol || ''}`,
         }
       }
 
-      // Rewrite all local <script src="..."> to Blob URLs (with or without leading ./)
+      // Rewrite local scripts to isolated-origin data URLs (with or without leading ./).
       const scriptMatches = [...html.matchAll(/<script\b([^>]*)src=['"]([^'"]+)['"]([^>]*)>\s*<\/script>/gi)];
       for (const sm of scriptMatches) {
         const jsPath = resolveAssetPath(entry, sm[2], allPaths);
@@ -5375,19 +5938,50 @@ ${approach?.oversightProtocol || ''}`,
           const rawCode = await readAny(jsPath).catch(() => '');
           const isEsMod = /^\s*(?:import|export)\b/m.test(rawCode);
           const hasModuleAttr = /type\s*=\s*['"]module['"]/i.test(sm[1] + sm[3]);
-          const blobUrl = await bundleJsModule(jsPath);
-          if (blobUrl) {
+          const moduleSpecifier = await bundleJsModule(jsPath);
+          const moduleUrl = moduleSpecifier ? moduleDataUrlFor(jsPath) : '';
+          if (moduleUrl) {
             const extraAttr = isEsMod && !hasModuleAttr ? ' type="module"' : '';
             if (isEsMod && !hasModuleAttr) {
               pushLiveLog('warn', `${entry}: <script src="${sm[2]}"> uses ES import/export without type="module" (auto-shimmed in Live Tab)`);
             }
-            html = html.replace(sm[0], `<script${sm[1]}${extraAttr} src="${blobUrl}"${sm[3]}></script>`);
+            html = html.replace(sm[0], `<script${sm[1]}${extraAttr} src="${moduleUrl}"${sm[3]}></script>`);
           }
         } else if (!/^(?:https?:|data:|blob:)/i.test(sm[2])) {
           const missMsg = `Missing local script "${sm[2]}" referenced by ${entry}`;
           pushLiveLog('error', missMsg);
           html = html.replace(sm[0], `<script>console.error(${JSON.stringify(missMsg)});</script>`);
         }
+      }
+
+      const virtualImports = Object.fromEntries(
+        [...jsModuleSources.keys()].map((path) => [moduleSpecifierFor(path), moduleDataUrlFor(path)])
+      );
+      if (Object.keys(virtualImports).length) {
+        const importMaps = [...html.matchAll(/<script\b(?=[^>]*\btype\s*=\s*(['"])importmap\1)[^>]*>([\s\S]*?)<\/script\s*>/gi)];
+        const imports = Object.create(null);
+        const scopes = Object.create(null);
+        for (const match of importMaps) {
+          try {
+            const parsed = JSON.parse(match[2]);
+            if (parsed?.imports && typeof parsed.imports === 'object' && !Array.isArray(parsed.imports)) {
+              Object.assign(imports, parsed.imports);
+            }
+            if (parsed?.scopes && typeof parsed.scopes === 'object' && !Array.isArray(parsed.scopes)) {
+              for (const [scope, entries] of Object.entries(parsed.scopes)) {
+                if (!entries || typeof entries !== 'object' || Array.isArray(entries)) continue;
+                scopes[scope] = Object.assign(Object.create(null), scopes[scope] || {}, entries);
+              }
+            }
+          } catch (error) {
+            pushLiveLog('error', `${entry}: could not merge an invalid import map: ${String(error?.message || error).slice(0, 180)}`);
+          }
+          html = html.replace(match[0], '');
+        }
+        Object.assign(imports, virtualImports);
+        const importMap = `<script type="importmap">${JSON.stringify({ imports, scopes }).replace(/<\/script/gi, '<\\/script')}</script>`;
+        if (/<head\b[^>]*>/i.test(html)) html = html.replace(/<head\b[^>]*>/i, (match) => `${match}\n${importMap}`);
+        else html = `${importMap}\n${html}`;
       }
 
       // Virtual File Map for JSON, CSV, TXT, SVG so fetch('./data.json') works in srcdoc
@@ -5544,7 +6138,6 @@ ${approach?.oversightProtocol || ''}`,
 
     const closeLiveTab = () => {
       liveState.active = false;
-      revokeLiveBlobs();
       liveOverlayEl = null;
       ctx.editor.setOverlay(null);
       ctx.dom.codeEditor.focus();
@@ -5588,7 +6181,7 @@ ${approach?.oversightProtocol || ''}`,
             </div>
             <div class="cp-live-body">
               <div class="cp-live-stage">
-                <iframe id="cp-live-frame" title="Copilot live project preview" sandbox="allow-scripts allow-same-origin" style="width:100%;height:100%;border:none;background:#fff;pointer-events:none;"></iframe>
+                <iframe id="cp-live-frame" title="Copilot live project preview" sandbox="allow-scripts" style="width:100%;height:100%;border:none;background:#fff;pointer-events:none;"></iframe>
                 <div class="cp-live-shield" title="AI is controlling this live tab — read-only for user"></div>
               </div>
               <div class="cp-live-side">
@@ -5621,7 +6214,7 @@ ${approach?.oversightProtocol || ''}`,
           resolve({ ok: false, error: 'Live probe command timed out', result: null });
         }, 4000);
         const onMsg = (e) => {
-          if (e.data?.source === 'aurelia-live-res' && e.data.cmdId === cmdId) {
+          if (e.source === frame.contentWindow && e.data?.source === 'aurelia-live-res' && e.data.cmdId === cmdId) {
             clearTimeout(timer);
             window.removeEventListener('message', onMsg);
             resolve(e.data);
@@ -5632,7 +6225,8 @@ ${approach?.oversightProtocol || ''}`,
       });
 
     const onLiveEvtMessage = (e) => {
-      if (e.data?.source === 'aurelia-live-evt' && liveState.active) {
+      const liveFrame = liveOverlayEl?.querySelector('#cp-live-frame');
+      if (e.source === liveFrame?.contentWindow && e.data?.source === 'aurelia-live-evt' && liveState.active) {
         pushLiveLog(e.data.level || 'info', e.data.msg);
       }
     };
@@ -5750,32 +6344,33 @@ You can:
         if (parsed.patches.length || parsed.tools.length) {
           for (const p of parsed.patches) {
             try {
-              const before = sharedWritten.has(p.path) ? sharedWritten.get(p.path) : await ctx.fs.readFile(p.path);
+              const path = normalizeCopilotPath(p.path);
+              const before = sharedWritten.has(path) ? sharedWritten.get(path) : await ctx.fs.readFile(path);
               const applied = applyPatch(before, p);
               if (!applied.ok) {
-                if (!liveReadFiles.has(p.path)) {
-                  liveReadFiles.add(p.path);
+                if (!liveReadFiles.has(path)) {
+                  liveReadFiles.add(path);
                   const n = numberLines(before, 1, 140);
-                  carryFeedback.push(`Patch failed on ${p.path}: ${applied.error}\nExact current lines:\n${n.text}`);
-                  pushLiveLog('warn', `READ-BEFORE-EDIT — patch failed on ${p.path}; exact lines injected into next round`);
+                  carryFeedback.push(`Patch failed on ${path}: ${applied.error}\nExact current lines:\n${n.text}`);
+                  pushLiveLog('warn', `READ-BEFORE-EDIT — patch failed on ${path}; exact lines injected into next round`);
                 } else {
-                  carryFeedback.push(`Patch failed on ${p.path}: ${applied.error}`);
-                  pushLiveLog('warn', `Patch failed on ${p.path}: ${applied.error}`);
+                  carryFeedback.push(`Patch failed on ${path}: ${applied.error}`);
+                  pushLiveLog('warn', `Patch failed on ${path}: ${applied.error}`);
                 }
                 continue;
               }
-              const syn = checkSyntax(p.path, applied.content);
+              const syn = checkSyntax(path, applied.content);
               if (!syn.valid) {
-                pushLiveLog('error', `Syntax error in ${p.path}: ${syn.error}`);
+                pushLiveLog('error', `Syntax error in ${path}: ${syn.error}`);
                 continue;
               }
-              sharedWritten.set(p.path, applied.content);
+              sharedWritten.set(path, applied.content);
               const diff = computeDiff(before, applied.content);
               const chg = {
                 id: `c_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
                 turnId: msg.turnId,
                 type: 'edit',
-                path: p.path,
+                path,
                 beforeContent: before,
                 afterContent: applied.content,
                 ...diff,
@@ -5785,9 +6380,9 @@ You can:
               msg.changes.push(chg);
               editedAny = true;
               liveState.fixesApplied++;
-              addToWorkingSet([p.path]);
-              const imp = await getImpactNeighbors(p.path, sharedWritten);
-              pushLiveLog('ok', `Live-patched ${p.path}${imp.importedBy.length ? ` (dependents: ${imp.importedBy.join(', ')})` : ''}`);
+              addToWorkingSet([path]);
+              const imp = await getImpactNeighbors(path, sharedWritten);
+              pushLiveLog('ok', `Live-patched ${path}${imp.importedBy.length ? ` (dependents: ${imp.importedBy.join(', ')})` : ''}`);
             } catch (err) {
               pushLiveLog('error', `Live fix error on ${p.path}: ${err.message}`);
             }
@@ -5795,22 +6390,24 @@ You can:
           for (const t of parsed.tools) {
             if (t.tool === 'create_file' && t.path && t.content) {
               try {
-                const syn = checkSyntax(t.path, t.content);
+                const path = normalizeCopilotPath(t.path);
+                const content = String(t.content);
+                const syn = checkSyntax(path, content);
                 if (!syn.valid) {
-                  pushLiveLog('error', `Syntax error in ${t.path}: ${syn.error}`);
+                  pushLiveLog('error', `Syntax error in ${path}: ${syn.error}`);
                   continue;
                 }
-                const exists = sharedWritten.has(t.path) || (await ctx.fs.exists(t.path));
-                const before = exists ? (sharedWritten.has(t.path) ? sharedWritten.get(t.path) : await ctx.fs.readFile(t.path)) : '';
-                sharedWritten.set(t.path, t.content);
-                const diff = computeDiff(before, t.content);
+                const exists = sharedWritten.has(path) || (await ctx.fs.exists(path));
+                const before = exists ? (sharedWritten.has(path) ? sharedWritten.get(path) : await ctx.fs.readFile(path)) : '';
+                sharedWritten.set(path, content);
+                const diff = computeDiff(before, content);
                 const chg = {
                   id: `c_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
                   turnId: msg.turnId,
                   type: exists ? 'edit' : 'create',
-                  path: t.path,
+                  path,
                   beforeContent: before,
-                  afterContent: t.content,
+                  afterContent: content,
                   ...diff,
                   status: 'pending'
                 };
@@ -5818,8 +6415,8 @@ You can:
                 msg.changes.push(chg);
                 editedAny = true;
                 liveState.fixesApplied++;
-                addToWorkingSet([t.path]);
-                pushLiveLog('ok', `Live-wrote ${t.path}`);
+                addToWorkingSet([path]);
+                pushLiveLog('ok', `Live-wrote ${path}`);
               } catch (err) {
                 pushLiveLog('error', `Live write error on ${t.path}: ${err.message}`);
               }
@@ -5954,7 +6551,9 @@ You can:
           addToWorkingSet([...new Set(tasks.flatMap((t) => t.files || []))].filter(Boolean));
           msg.text =
             `Prepared **${tasks.length}-step** Architecture & Implementation Plan:\n\n` +
-            tasks.map((t) => `- **${t.id}** [${t.phase}] ${t.title}${t.files.length ? ` (\`${t.files.join(', ')}\`)` : ''}`).join('\n');
+            tasks.map((t) =>
+              `- **${t.id}** [${t.phase}/${t.stage}; P${t.priority}${t.reviewGate ? '; review gate' : ''}] ${t.title}${t.files.length ? ` (\`${t.files.join(', ')}\`)` : ''}`
+            ).join('\n');
         } else if (!useProjectTaskBoard) {
           state.liveStatus = runMode === 'ask' ? 'Answering…' : 'Editing…';
           updateUiBars();
@@ -5994,22 +6593,36 @@ You can:
             blueprint = board.blueprint;
             tasks = board.tasks;
           }
+          if (tasks.length > COPILOT_MAX_PROJECT_TASKS) {
+            throw new Error(`The generated task plan exceeds the ${COPILOT_MAX_PROJECT_TASKS}-task checkpoint limit. No work was started; narrow or stage the project scope.`);
+          }
           msg.blueprint = blueprint;
           msg.tasks = tasks;
-          try {
-            await updateProjectMemory({ goal, blueprint, tasks, refreshGraph: false });
-          } catch (memoryError) {
-            msg.refs.push(`Private project memory update failed: ${redactSecrets(String(memoryError?.message || memoryError)).slice(0, 240)}`);
-          }
-          await ensureProjectMemory();
           activeProjectRun = {
             runId: opts.resumeCheckpoint?.runId || `run_${Date.now().toString(36)}`,
             workspaceScope: activeMemoryWorkspace,
             goal,
             blueprint,
             tasks,
-            status: 'running'
+            status: 'running',
+            review: {
+              version: 1,
+              updatedAt: Date.now(),
+              gates: {
+                plan: { status: inspectTaskGraph(tasks).length ? 'needs_attention' : 'passed', checkedAt: Date.now(), summary: 'Plan graph and task metadata loaded.' },
+                taskVerification: { status: 'pending', checkedAt: 0, summary: '' },
+                integration: { status: 'pending', checkedAt: 0, summary: '' },
+                projectReview: { status: 'pending', checkedAt: 0, summary: '' }
+              },
+              history: (Array.isArray(opts.resumeCheckpoint?.review?.history) ? opts.resumeCheckpoint.review.history : []).slice(-40)
+            }
           };
+          try {
+            await updateProjectMemory({ goal, blueprint, tasks, review: activeProjectRun.review, refreshGraph: false });
+          } catch (memoryError) {
+            msg.refs.push(`Private project memory update failed: ${redactSecrets(String(memoryError?.message || memoryError)).slice(0, 240)}`);
+          }
+          await ensureProjectMemory();
           try {
             await saveProjectRunCheckpoint(activeProjectRun);
           } catch (checkpointError) {
@@ -6046,7 +6659,13 @@ You can:
           };
 
           const executeTaskQueue = async () => {
-            for (const task of tasks) {
+            for (let taskIndex = 0; taskIndex < tasks.length; taskIndex++) {
+              const task = tasks[taskIndex];
+              Object.assign(task, normalizeCopilotTask(task, taskIndex));
+              if (task.status === 'done' && !hasCopilotTaskVerificationEvidence(task)) {
+                task.status = 'pending';
+                task.note = 'Reopened because this task has no passing verification record.';
+              }
               task.attempts = clampCopilotInteger(task.attempts, 0, TASK_MAX_ATTEMPTS, 0);
               task.failureHistory = Array.isArray(task.failureHistory)
                 ? task.failureHistory.map((reason) => String(reason).slice(0, 700)).slice(-TASK_MAX_ATTEMPTS)
@@ -6138,6 +6757,7 @@ You can:
                       const depContext = depCtxRes.text;
                       const depFiles = depCtxRes.files;
                       let res;
+                      let taskReviewPassed = false;
                       const isFixTask = /^T_(?:WIRING|FIX|ORPHAN)_/.test(task.id || '');
                       if (approach.usesSubTasks && !isFixTask) {
                         const micros = await expandMicroTaskList(task, goal, blueprint, liveMap, depContext);
@@ -6147,12 +6767,13 @@ You can:
                           const mc = micros[mi];
                           const isWriteStep = mc.phase !== 'research';
                           const stepRes = await runSingleTaskLoop({
-                            taskPrompt: `[${task.phase.toUpperCase()} -> MICRO ${mi + 1}/${micros.length} (${mc.phase.toUpperCase()})] ${task.title}\nREASONING: ${mc.reasoning}\nACTION: ${mc.action}\nTarget file(s): ${task.files.join(', ') || 'create/edit appropriate files'}${recoveryContext}${microNotes.length ? `\nPREVIOUS MICRO-STEPS:\n${microNotes.join('\n')}` : ''}`,
+                            taskPrompt: `[${task.phase.toUpperCase()} / ${task.stage.toUpperCase()} -> MICRO ${mi + 1}/${micros.length} (${mc.phase.toUpperCase()})] ${task.title}\nPRIORITY: ${task.priority}/100\nREVIEW CHECKPOINT: ${task.reviewGate ? 'required after code changes' : 'not required'}\nACCEPTANCE: ${task.acceptanceCriteria}\nREASONING: ${mc.reasoning}\nACTION: ${mc.action}\nTarget file(s): ${task.files.join(', ') || 'create/edit appropriate files'}${recoveryContext}${microNotes.length ? `\nPREVIOUS MICRO-STEPS:\n${microNotes.join('\n')}` : ''}`,
                             taskTitle: `${task.title} (${mc.phase})`,
                             taskId: task.id,
                             targetFiles: task.files,
                             strictTargetFiles: Boolean(task.files?.length),
                             requireWrites: mc.phase === 'develop' || mc.phase === 'work',
+                            requireReview: Boolean(task.reviewGate && isWriteStep),
                             allowWrites: isWriteStep,
                             goal,
                             blueprint,
@@ -6173,6 +6794,10 @@ You can:
                             autoKeepTurn
                           });
                           microNotes.push(`- [${mc.phase}] ${stepRes.reply}`);
+                          if (stepRes.changes?.length && task.reviewGate && !stepRes.reviewPassed) {
+                            throw new Error(`Required file review did not pass for micro-step ${mi + 1}: ${task.title}`);
+                          }
+                          if (stepRes.changes?.length && stepRes.reviewPassed) taskReviewPassed = true;
                           if (isWriteStep || !res) res = stepRes;
                         }
                         if (task.phase === 'polish' && !(res?.changes?.length)) {
@@ -6184,12 +6809,13 @@ You can:
                         }
                       } else {
                         res = await runSingleTaskLoop({
-                          taskPrompt: `[${task.phase.toUpperCase()}] ${task.title}\nTarget file(s): ${task.files.join(', ') || 'create/edit appropriate files'}\nInstructions: ${task.instructions}${task.acceptanceCriteria ? `\nACCEPTANCE CRITERIA (must satisfy before finishing): ${task.acceptanceCriteria}` : ''}${recoveryContext}`,
+                          taskPrompt: `[${task.phase.toUpperCase()} / ${task.stage.toUpperCase()}] ${task.title}\nPRIORITY: ${task.priority}/100\nREVIEW CHECKPOINT: ${task.reviewGate ? 'required after code changes' : 'not required'}\nTarget file(s): ${task.files.join(', ') || 'create/edit appropriate files'}\nInstructions: ${task.instructions}\nACCEPTANCE CRITERIA (must satisfy before finishing): ${task.acceptanceCriteria}${recoveryContext}`,
                           taskTitle: task.title,
                           taskId: task.id,
                           targetFiles: task.files,
                           strictTargetFiles: Boolean(task.files?.length),
                           requireWrites: true,
+                          requireReview: Boolean(task.reviewGate),
                           goal,
                           blueprint,
                           depContext,
@@ -6208,6 +6834,7 @@ You can:
                           snap,
                           autoKeepTurn
                         });
+                        taskReviewPassed = Boolean(res?.reviewPassed);
                       }
                       if (state.abortController.signal.aborted) throw new Error('Task interrupted because the user stopped the run.');
                       if (transitionTask(task, 'verifying')) renderMessages();
@@ -6215,12 +6842,29 @@ You can:
                       if (verifyErrs.length) {
                         throw new Error(`Verification failed: ${verifyErrs.slice(0, 3).join('; ')}`);
                       }
+                      if (task.reviewGate && res?.changes?.length && !taskReviewPassed) {
+                        throw new Error('Required task-level review did not pass for the changed file or snippet.');
+                      }
                       const failedChecks = getCopilotFailedValidationChecks(msg.validationRuns)
                         .filter((check) => check.taskId === task.id);
                       if (failedChecks.length) {
                         throw new Error(`Workspace check failed: ${failedChecks.map((check) => `${check.check} (${check.scriptName})`).join(', ')}`);
                       }
                       if (state.abortController.signal.aborted) throw new Error('Task interrupted because the user stopped the run.');
+                      const successfulChecks = (msg.validationRuns || [])
+                        .filter((check) => check.taskId === task.id && check.status === 'pass')
+                        .map((check) => `${check.check}:${check.scriptName || 'project'}`);
+                      task.verification = {
+                        status: 'pass',
+                        checkedAt: Date.now(),
+                        checks: [...new Set([
+                          'target-files',
+                          'syntax',
+                          ...(task.reviewGate ? [taskReviewPassed ? 'reviewer-approval' : 'review-not-needed'] : []),
+                          ...successfulChecks
+                        ])].slice(0, 12)
+                      };
+                      task.verifiedAt = task.verification.checkedAt;
                       if (!transitionTask(task, 'done')) throw new Error(`Could not mark task ${task.id} complete after verification.`);
                       const digestPaths = [...new Set([
                         ...(Array.isArray(task.files) ? task.files : []),
@@ -6245,6 +6889,7 @@ You can:
                           goal,
                           blueprint,
                           tasks,
+                          review: activeProjectRun?.review,
                           changes: msg.changes,
                           stagedMap: sharedWritten,
                           refreshGraph: refreshProjectGraph
@@ -6255,6 +6900,10 @@ You can:
                       break;
                     } catch (err) {
                       const reason = redactSecrets(String(err?.message || err || 'Unknown task failure')).slice(0, 700);
+                      if (task.status !== 'done') {
+                        delete task.verification;
+                        delete task.verifiedAt;
+                      }
                       task.failureHistory.push(reason);
                       task.failureHistory = task.failureHistory.slice(-TASK_MAX_ATTEMPTS);
                       if (state.abortController.signal.aborted) {
@@ -6284,7 +6933,10 @@ You can:
                 });
 
                 activePromises.add(p);
-                p.finally(() => activePromises.delete(p));
+                p.then(
+                  () => activePromises.delete(p),
+                  () => activePromises.delete(p)
+                );
               }
 
               if (activePromises.size) await Promise.race(activePromises);
@@ -6305,6 +6957,7 @@ You can:
               followUps = await runPmOversightReview(goal, tasks, blueprint, sharedWritten, approach);
             } catch (err) {
               const reason = redactSecrets(String(err?.message || err || 'Unknown PM review error')).slice(0, 500);
+              updateProjectReviewGate('projectReview', 'unavailable', reason);
               msg.refs.push(`PM & Wiring Audit unavailable (round ${round}): ${reason}`);
             }
             const recovered = reopenRecoverableTasks(round);
@@ -6321,6 +6974,11 @@ You can:
             });
             if (!novelFollowUps.length && !recovered) break;
             if (novelFollowUps.length) {
+              if (tasks.length + novelFollowUps.length > COPILOT_MAX_PROJECT_TASKS) {
+                updateProjectReviewGate('projectReview', 'needs_attention', 'Follow-up tasks exceeded the persisted task-board limit.');
+                msg.refs.push(`PM review identified follow-up work beyond the ${COPILOT_MAX_PROJECT_TASKS}-task limit; remaining tasks were not added.`);
+                break;
+              }
               msg.refs.push(`PM & Wiring Audit added ${novelFollowUps.length} new task(s) (round ${round})`);
               tasks.push(...novelFollowUps);
             }
@@ -6342,6 +7000,7 @@ You can:
               taskPrompt: `FINAL POLISH: Audit workspace (${touched.slice(0, 25).join(', ')}). Wiring check: ${wiring.missingFiles.length} missing files, ${wiring.brokenNamedImports.length} broken imports, ${wiring.missingDomIds.length} missing DOM IDs.`,
               taskTitle: 'Final Polish',
               requireWrites: false,
+              requireReview: true,
               goal,
               blueprint,
               sharedWritten,
@@ -6386,17 +7045,17 @@ You can:
               ...wiring.orphanedFiles.map((path) => `Possibly unwired script/style (review): ${path}`)
             ] : [])
           ];
-          for (let finalRound = 1; finalRound <= 2 && !state.abortController.signal.aborted; finalRound++) {
-            const issues = describeWiringIssues(finalWiring);
-            if (!hasCopilotBlockingWiringIssues(finalWiring)) break;
-            state.liveStatus = `Repairing final wiring findings (${finalRound}/2)…`;
+          for (let finalRound = 1; finalRound <= 4 && !state.abortController.signal.aborted; finalRound++) {
+            state.liveStatus = `Final project review & wiring gate (${finalRound}/4)…`;
             updateUiBars();
             renderMessages();
             let followUps = [];
             try {
               followUps = await runPmOversightReview(goal, tasks, blueprint, sharedWritten, approach);
             } catch (error) {
-              msg.refs.push(`Final wiring audit unavailable: ${redactSecrets(String(error?.message || error)).slice(0, 240)}`);
+              const reason = redactSecrets(String(error?.message || error)).slice(0, 240);
+              updateProjectReviewGate('projectReview', 'unavailable', reason);
+              msg.refs.push(`Final project review unavailable: ${reason}`);
             }
             const known = new Set(
               tasks.map((task) => `${String(task.phase || '').toLowerCase()}|${String(task.title || '').trim().toLowerCase()}|${(task.files || []).map(String).sort().join(',')}`)
@@ -6407,12 +7066,24 @@ You can:
               known.add(key);
               return true;
             });
-            if (!novel.length) break;
-            msg.refs.push(`Final wiring audit added ${novel.length} repair task(s).`);
-            tasks.push(...novel);
-            renderMessages();
-            await executeTaskQueue();
-            finalWiring = await verifyProjectWiring(sharedWritten);
+            if (novel.length) {
+              if (tasks.length + novel.length > COPILOT_MAX_PROJECT_TASKS) {
+                updateProjectReviewGate('projectReview', 'needs_attention', 'Final review follow-ups exceeded the persisted task-board limit.');
+                msg.refs.push(`Final project review identified follow-up work beyond the ${COPILOT_MAX_PROJECT_TASKS}-task limit; remaining tasks were not added.`);
+                break;
+              }
+              msg.refs.push(`Final project review added ${novel.length} follow-up task(s).`);
+              tasks.push(...novel);
+              updateProjectReviewGate('taskVerification', 'pending', 'New project review tasks require execution.');
+              renderMessages();
+              await executeTaskQueue();
+              finalWiring = await verifyProjectWiring(sharedWritten);
+              continue;
+            }
+            if (hasCopilotBlockingWiringIssues(finalWiring)) {
+              updateProjectReviewGate('integration', 'needs_attention', describeWiringIssues(finalWiring).slice(0, 4).join('; '));
+            }
+            break;
           }
 
           const finalWiringIssues = describeWiringIssues(finalWiring);
@@ -6428,11 +7099,28 @@ You can:
           } catch (memoryError) {
             msg.refs.push(`Private project memory update failed: ${redactSecrets(String(memoryError?.message || memoryError)).slice(0, 240)}`);
           }
-          const doneCount = tasks.filter((t) => t.status === 'done').length;
-          const incomplete = tasks.filter((task) => task.status !== 'done');
-          const memoryPersistenceFailed = msg.refs.some((ref) => /Private project memory update failed/i.test(ref));
+          const doneCount = tasks.filter((task) => task.status === 'done' && hasCopilotTaskVerificationEvidence(task)).length;
+          const incomplete = tasks.filter((task) => task.status !== 'done' || !hasCopilotTaskVerificationEvidence(task));
           const failedValidationChecks = getCopilotFailedValidationChecks(msg.validationRuns);
-          const hasIncompleteWork = incomplete.length || hasCopilotBlockingWiringIssues(finalWiring) || memoryPersistenceFailed || runtimeVerificationIncomplete || failedValidationChecks.length > 0;
+          updateProjectReviewGate(
+            'taskVerification',
+            incomplete.length ? 'needs_attention' : 'passed',
+            incomplete.length ? `${incomplete.length} task(s) remain unfinished.` : `All ${tasks.length} tasks have passing verification evidence.`
+          );
+          updateProjectReviewGate(
+            'integration',
+            hasCopilotBlockingWiringIssues(finalWiring) ? 'needs_attention' : 'passed',
+            finalWiringIssues.slice(0, 4).join('; ') || 'Final deterministic wiring checks passed.'
+          );
+          try {
+            await updateProjectMemory({ tasks, review: activeProjectRun?.review });
+          } catch (memoryError) {
+            msg.refs.push(`Private project memory update failed: ${redactSecrets(String(memoryError?.message || memoryError)).slice(0, 240)}`);
+          }
+          const memoryPersistenceFailed = msg.refs.some((ref) => /Private project memory update failed/i.test(ref));
+          const projectReviewPassed = activeProjectRun?.review?.gates?.projectReview?.status === 'passed';
+          const projectReviewSummary = activeProjectRun?.review?.gates?.projectReview?.summary || 'The final project review gate did not pass.';
+          const hasIncompleteWork = state.abortController.signal.aborted || incomplete.length || hasCopilotBlockingWiringIssues(finalWiring) || memoryPersistenceFailed || runtimeVerificationIncomplete || failedValidationChecks.length > 0 || !projectReviewPassed;
           const validationRuns = msg.validationRuns || [];
           if (validationRuns.length) {
             msg.refs.push(`Workspace validation: ${validationRuns.map((run) => `${run.check}=${run.status}${run.scriptName ? ` (${run.scriptName})` : ''}`).join(', ')}`);
@@ -6446,13 +7134,13 @@ You can:
           const failedValidationText = failedValidationChecks.map((run) => `${run.check} (${run.scriptName})${run.exitCode === null ? '' : ` exit ${run.exitCode}`}`).join(', ');
           const notRunValidationText = notRunProjectChecks.length ? `; project checks not run: ${notRunProjectChecks.join(', ')}` : '';
           const outcome = hasIncompleteWork
-            ? `**${state.abortController.signal.aborted ? 'Stopped' : 'Incomplete'}:** ${doneCount}/${tasks.length} tasks verified complete; ${incomplete.length} remain unfinished${failedValidationChecks.length ? `; ${failedValidationChecks.length} project check(s) failed (${failedValidationText})` : ''}${finalWiringIssues.length ? ` and ${finalWiringIssues.length} final wiring issue(s) remain` : ''}${runtimeVerificationIncomplete ? '; live runtime verification did not pass' : ''}${memoryPersistenceFailed ? '; project memory could not be saved' : ''}${notRunValidationText}.`
+            ? `**${state.abortController.signal.aborted ? 'Stopped' : 'Incomplete'}:** ${doneCount}/${tasks.length} tasks verified complete; ${incomplete.length} remain unfinished${failedValidationChecks.length ? `; ${failedValidationChecks.length} project check(s) failed (${failedValidationText})` : ''}${finalWiringIssues.length ? ` and ${finalWiringIssues.length} final wiring issue(s) remain` : ''}${!projectReviewPassed ? `; final project review did not pass (${projectReviewSummary})` : ''}${runtimeVerificationIncomplete ? '; live runtime verification did not pass' : ''}${memoryPersistenceFailed ? '; project memory could not be saved' : ''}${notRunValidationText}.`
             : `**Completed all ${tasks.length} tasks with available static checks**${notRunValidationText}.`;
           const incompleteDetails = hasIncompleteWork
             ? `\n\nRemaining task details:\n${incomplete.map((task) => {
                 const reason = task.note || (task.status === 'pending' ? 'Not started before the run ended.' : 'Requires manual review.');
                 return `- **${task.id} ${task.title}** [${task.status}${task.attempts ? `, ${task.attempts}/${TASK_MAX_ATTEMPTS} attempts` : ''}]: ${reason}`;
-              }).join('\n')}${failedValidationChecks.length ? `\n\nFailed project checks:\n${failedValidationText}` : ''}${finalWiringIssues.length ? `\n\nFinal verification findings:\n${finalWiringIssues.slice(0, 12).map((issue) => `- ${issue}`).join('\n')}` : ''}${runtimeVerificationIncomplete ? '\n\nThe live preview did not provide a clean, explicit runtime verification.' : ''}${memoryPersistenceFailed ? '\n\nProject notes/import graph were not saved to local plugin storage.' : ''}`
+              }).join('\n')}${failedValidationChecks.length ? `\n\nFailed project checks:\n${failedValidationText}` : ''}${finalWiringIssues.length ? `\n\nFinal verification findings:\n${finalWiringIssues.slice(0, 12).map((issue) => `- ${issue}`).join('\n')}` : ''}${!projectReviewPassed ? `\n\nFinal project review gate:\n- ${projectReviewSummary}` : ''}${runtimeVerificationIncomplete ? '\n\nThe live preview did not provide a clean, explicit runtime verification.' : ''}${memoryPersistenceFailed ? '\n\nProject notes/import graph were not saved to local plugin storage.' : ''}`
             : '';
           msg.text =
             `${outcome} (**${msg.changes.length}** file change(s)${autoKeepTurn ? ', auto-kept' : ''}).` +
@@ -6468,12 +7156,22 @@ You can:
         msg.text = err.name === 'AbortError' ? (msg.text ? `${msg.text}\n\n*(Stopped)*` : 'Stopped.') : `**Unable to complete request:** ${err.message}`;
       } finally {
         if (activeProjectRun) {
+          clearTimeout(projectCheckpointTimer);
+          projectCheckpointTimer = null;
           if (state.abortController?.signal.aborted) activeProjectRun.status = 'interrupted';
           else if (activeProjectRun.status === 'running') activeProjectRun.status = 'incomplete';
           try {
             await saveProjectRunCheckpoint(activeProjectRun);
           } catch (checkpointError) {
-            msg.refs.push(`Resume checkpoint persistence failed: ${redactSecrets(String(checkpointError?.message || checkpointError)).slice(0, 180)}`);
+            const reason = redactSecrets(String(checkpointError?.message || checkpointError)).slice(0, 180);
+            msg.refs.push(`Resume checkpoint persistence failed: ${reason}`);
+            if (activeProjectRun.status === 'complete') {
+              activeProjectRun.status = 'incomplete';
+              msg.text = msg.text.replace(
+                /^\*\*Completed all \d+ tasks with available static checks\*\*/,
+                `**Incomplete:** All tasks passed, but the final project checkpoint could not be saved (${reason})`
+              );
+            }
           }
           activeProjectRun = null;
         }
@@ -6488,7 +7186,7 @@ You can:
         if (state.promptQueue.length) {
           const nextQ = state.promptQueue.shift();
           renderQueueBar();
-          setTimeout(() => runTurn(nextQ), 50);
+          void runTurn(nextQ);
         }
       }
     };
@@ -6502,9 +7200,16 @@ You can:
         return ctx.ui.toast(`Could not load the saved project checkpoint: ${redactSecrets(String(error?.message || error)).slice(0, 180)}`, 'error');
       }
       if (!checkpoint) return ctx.ui.toast('No incomplete project checkpoint is available for this workspace.', 'gold');
-      const currentFileDigests = {};
+      const currentFileDigests = Object.create(null);
       const checkpointPaths = [...new Set(checkpoint.tasks.flatMap((task) => Object.keys(task.fileDigests || {})))];
-      for (const path of checkpointPaths) {
+      const normalizedCheckpointPaths = normalizeCopilotCheckpointPaths(checkpointPaths);
+      if (normalizedCheckpointPaths.invalidCount) {
+        ctx.ui.toast(
+          `${normalizedCheckpointPaths.invalidCount} unsafe saved file path fingerprint(s) were ignored and will require revalidation.`,
+          'gold'
+        );
+      }
+      for (const path of normalizedCheckpointPaths.normalized) {
         try {
           currentFileDigests[path] = await ctx.fs.exists(path) ? hashCopilotFileContent(await ctx.fs.readFile(path)) : null;
         } catch {
@@ -6874,13 +7579,15 @@ You can:
       clearGhost();
       clearNes();
     });
-    ctx.dom.codeEditor.addEventListener('click', clearGhost);
-    ctx.dom.codeEditor.addEventListener('scroll', () => {
+    const onEditorClick = () => clearGhost();
+    const onEditorScroll = () => {
       if (state.activeGhost) {
         ghostEl.scrollTop = ctx.dom.codeEditor.scrollTop;
         ghostEl.scrollLeft = ctx.dom.codeEditor.scrollLeft;
       }
-    });
+    };
+    ctx.dom.codeEditor.addEventListener('click', onEditorClick);
+    ctx.dom.codeEditor.addEventListener('scroll', onEditorScroll);
 
     ctx.events.on('editor:keydown', ({ event }) => {
       if (state.activeGhost && (ctx.dom.codeEditor.selectionStart !== state.activeGhost.pos || ctx.dom.codeEditor.selectionStart !== ctx.dom.codeEditor.selectionEnd)) {
@@ -6989,7 +7696,7 @@ You can:
       .cp-refs { font-size: 10.5px; color: var(--text-muted); }
       .cp-refs summary { cursor: pointer; user-select: none; }
       .cp-refs summary:hover { color: var(--text-dim); }
-      .cp-refs-list { margin-top: 4px; padding-left: 10px; border-left: 1px solid var(--border); font-family: var(--font-mono); font-size: 10px; display: flex; flex-direction: column; gap: 2px; }
+      .cp-refs-list { min-width: 0; margin-top: 4px; padding-left: 10px; border-left: 1px solid var(--border); font-family: var(--font-mono); font-size: 10px; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
       .cp-critique { border: 1px solid var(--border-gold); background: rgba(212, 175, 55, 0.05); border-radius: 3px; padding: 6px 8px; font-size: 11px; color: var(--text-dim); }
       .cp-critique-hdr { color: var(--gold-bright); font-weight: 600; font-size: 10px; margin-bottom: 3px; letter-spacing: 0.04em; }
       .cp-task-done { color: var(--success); }
@@ -6998,7 +7705,7 @@ You can:
       .cp-msg-files { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
       .cp-msg-file-pill { min-height: 24px; font-family: var(--font-mono); font-size: 10px; padding: 2px 6px; border-radius: 2px; border: 1px solid var(--border); background: var(--bg-0); color: var(--text-dim); cursor: pointer; text-align: left; }
       .cp-msg-file-pill:hover { border-color: var(--border-gold); color: var(--gold); }
-      .cp-msg-file-pill:focus-visible, .cp-diff-file:focus-visible, .dbg-table tr.clickable:focus-visible { outline: 2px solid var(--gold-bright); outline-offset: 2px; }
+      .cp-msg-file-pill:focus-visible, .cp-diff-file:focus-visible, .cp-refs summary:focus-visible, .dbg-table tr.clickable:focus-visible { outline: 2px solid var(--gold-bright); outline-offset: 2px; }
       .cp-code { border: 1px solid var(--border); background: var(--bg-0); border-radius: 3px; overflow: hidden; margin: 4px 0; }
       .cp-code-bar { display: flex; justify-content: space-between; align-items: center; padding: 3px 8px; background: var(--bg-1); border-bottom: 1px solid var(--border); font-family: var(--font-mono); font-size: 10px; color: var(--text-dim); }
       .cp-code pre { margin: 0; padding: 8px; overflow-x: auto; font-family: var(--font-mono); font-size: 11px; }
@@ -7188,9 +7895,10 @@ You can:
       qb.innerHTML =
         `<div style="color:var(--gold);font-weight:600;">Queued Prompts (${state.promptQueue.length})</div>` +
         state.promptQueue
-          .map(
-            (q, i) => `<div class="cp-queue-item"><span>${i + 1}. ${esc(q.slice(0, 60))}</span><button class="micro-btn" data-qrm="${i}">×</button></div>`
-          )
+          .map((q, i) => {
+            const prompt = String(q ?? '');
+            return `<div class="cp-queue-item"><span title="${esc(prompt)}">${i + 1}. ${esc(prompt.slice(0, 60))}</span><button type="button" class="micro-btn" data-qrm="${i}" aria-label="Remove queued prompt ${i + 1}">×</button></div>`;
+          })
           .join('');
       qb.querySelectorAll('[data-qrm]').forEach((b) => {
         b.onclick = () => {
@@ -7210,7 +7918,7 @@ You can:
       }
       strip.classList.remove('hidden');
       strip.innerHTML = state.pendingImages
-        .map((im, i) => `<span class="cp-img-pill">🖼 ${esc(im.name)} <button class="micro-btn" data-irm="${i}">×</button></span>`)
+        .map((im, i) => `<span class="cp-img-pill">🖼 ${esc(im.name)} <button type="button" class="micro-btn" data-irm="${i}" aria-label="Remove attachment ${esc(im.name)}">×</button></span>`)
         .join('');
       strip.querySelectorAll('[data-irm]').forEach((b) => {
         b.onclick = () => {
@@ -7461,16 +8169,17 @@ You can:
           const details = document.createElement('details');
           details.className = 'cp-refs';
           if (isWorking && m.tasks?.length) details.open = true;
-          const doneN = (m.tasks || []).filter((t) => t.status === 'done').length;
+          const doneN = (m.tasks || []).filter((t) => t.status === 'done' && hasCopilotTaskVerificationEvidence(t)).length;
           const label = m.tasks?.length
-            ? `Task Board (${doneN}/${m.tasks.length} done) · ${m.refs?.length || 0} refs`
+            ? `Task Board (${doneN}/${m.tasks.length} verified) · ${m.refs?.length || 0} refs`
             : `Used ${m.refs?.length || m.notes?.length || 1} reference(s)`;
 
           const taskHtml = (m.tasks || [])
             .map((t) => {
+              const verified = hasCopilotTaskVerificationEvidence(t);
               const icon =
                 t.status === 'done'
-                  ? '✓'
+                  ? verified ? '✓' : '!'
                   : t.status === 'running'
                   ? '⟳'
                   : t.status === 'verifying'
@@ -7482,7 +8191,7 @@ You can:
                   : '○';
               const cls =
                 t.status === 'done'
-                  ? 'cp-task-done'
+                  ? verified ? 'cp-task-done' : 'cp-task-fail'
                   : t.status === 'running'
                   ? 'cp-task-run'
                   : t.status === 'verifying'
@@ -7496,7 +8205,16 @@ You can:
               const taskNote = t.note
                 ? `<div style="opacity:.72;font-size:10px;margin:2px 0 5px 18px;white-space:pre-wrap;overflow-wrap:anywhere;">${esc(t.note)}</div>`
                 : '';
-              return `<div class="${cls}">${icon} [${esc(t.phase)}] ${esc(t.title)}${attemptLabel}</div>${taskNote}`;
+              const stageLabel = t.stage ? `/${esc(t.stage)}` : '';
+              const priorityLabel = t.priority === undefined ? '' : ` · P${esc(t.priority)}`;
+              const reviewLabel = t.reviewGate ? ' · review gate' : '';
+              const statusLabel = t.status === 'done'
+                ? verified ? 'verified' : 'completion evidence missing'
+                : String(t.status || 'pending');
+              const evidence = verified
+                ? `<div style="opacity:.62;font-size:9px;margin:0 0 4px 18px;">Verified: ${esc((t.verification.checks || []).join(', ') || 'task checks')}</div>`
+                : t.status === 'done' ? '<div style="opacity:.8;font-size:9px;margin:0 0 4px 18px;">Completion evidence missing</div>' : '';
+              return `<div class="${cls}"><span role="img" aria-label="Task status: ${esc(statusLabel)}">${icon}</span> [${esc(t.phase)}${stageLabel}${priorityLabel}] ${esc(t.title)}${reviewLabel}${attemptLabel}</div>${taskNote}${evidence}`;
             })
             .join('');
 
@@ -8133,7 +8851,7 @@ You can:
             <label class="setting-row"><span>Max Steps / Perseverance (-1 = no practical cap)</span><input type="number" id="cm-steps" min="-1" max="200" class="thin-input" style="width:75px" value="${state.config.maxSteps}" /></label>
             <label class="setting-row"><span>Protect Existing Files Above (lines)</span><input type="number" id="cm-over" min="20" max="500" class="thin-input" style="width:75px" value="${state.config.maxOverwriteLines}" /></label>
             <label class="setting-row"><span>Board of Experts + Parallel Service Pods</span><input type="checkbox" id="cm-board" ${state.config.enableBoardParallel ? 'checked' : ''} /></label>
-            <label class="setting-row"><span>Non-blocking 2nd-Model Reviewer Critique</span><input type="checkbox" id="cm-rev" ${state.config.enableReviewer ? 'checked' : ''} /></label>
+            <label class="setting-row"><span>Optional single-edit review (project task reviews are required)</span><input type="checkbox" id="cm-rev" ${state.config.enableReviewer ? 'checked' : ''} /></label>
             <label class="setting-row"><span>Streaming SSE Responses</span><input type="checkbox" id="cm-stream" ${state.config.enableStreaming ? 'checked' : ''} /></label>
             <label class="setting-row"><span>Native Tool Calling (when supported)</span><input type="checkbox" id="cm-tools" ${state.config.enableNativeTools ? 'checked' : ''} /></label>
             <label class="setting-row"><span>Redact Secrets / .env / API Keys</span><input type="checkbox" id="cm-redact" ${state.config.redactSecrets ? 'checked' : ''} /></label>
@@ -8344,8 +9062,8 @@ You can:
                 <div>
                   <div class="cp-split-send" id="cp-send-wrap">
                     <button class="btn-gold-sm" id="cp-send" type="button">Send</button>
-                    <button class="btn-gold-sm cp-send-dd-btn" id="cp-send-dd" type="button" aria-label="Send or queue options">▾</button>
-                    <div class="cp-send-menu hidden" id="cp-send-menu">
+                    <button class="btn-gold-sm cp-send-dd-btn" id="cp-send-dd" type="button" aria-label="Send or queue options" aria-controls="cp-send-menu" aria-expanded="false">▾</button>
+                    <div class="cp-send-menu hidden" id="cp-send-menu" role="group" aria-label="Send options">
                       <button class="menu-item" id="cp-act-send"><span>Send Now</span><span class="menu-shortcut">Enter</span></button>
                       <button class="menu-item" id="cp-act-queue"><span>Queue Prompt</span><span class="menu-shortcut">Alt+Enter</span></button>
                     </div>
@@ -8372,14 +9090,19 @@ You can:
         const autoKeepCb = container.querySelector('#cp-autokeep');
         const autoKeepLbl = container.querySelector('#cp-autokeep-lbl');
         const sendMenu = container.querySelector('#cp-send-menu');
+        const sendMenuButton = container.querySelector('#cp-send-dd');
         const imgInp = container.querySelector('#cp-img-inp');
+        const setSendMenuOpen = (open) => {
+          sendMenu.classList.toggle('hidden', !open);
+          sendMenuButton.setAttribute('aria-expanded', String(open));
+        };
 
         const submitPrompt = (forceQueue = false) => {
           const v = inp.value.trim();
           if (!v) return;
           inp.value = '';
           atPop.classList.add('hidden');
-          sendMenu.classList.add('hidden');
+          setSendMenuOpen(false);
           if (forceQueue || state.busy) {
             if (forceQueue) {
               state.promptQueue.push(v);
@@ -8512,9 +9235,9 @@ You can:
         });
 
         container.querySelector('#cp-send').onclick = () => submitPrompt(false);
-        container.querySelector('#cp-send-dd').onclick = (e) => {
+        sendMenuButton.onclick = (e) => {
           e.stopPropagation();
-          sendMenu.classList.toggle('hidden');
+          setSendMenuOpen(sendMenu.classList.contains('hidden'));
         };
         container.querySelector('#cp-act-send').onclick = () => submitPrompt(false);
         container.querySelector('#cp-act-queue').onclick = () => submitPrompt(true);
@@ -8522,9 +9245,16 @@ You can:
 
         if (sendMenuWinHandler) window.removeEventListener('click', sendMenuWinHandler);
         sendMenuWinHandler = (e) => {
-          if (!e.target.closest('#cp-send-wrap')) sendMenu.classList.add('hidden');
+          if (!e.target.closest('#cp-send-wrap')) setSendMenuOpen(false);
         };
         window.addEventListener('click', sendMenuWinHandler);
+        container.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape' && !sendMenu.classList.contains('hidden')) {
+            e.preventDefault();
+            setSendMenuOpen(false);
+            sendMenuButton.focus();
+          }
+        });
 
         inp.addEventListener('input', () => {
           const before = inp.value.slice(0, inp.selectionStart);
@@ -8669,11 +9399,32 @@ You can:
     rightPanel.open();
 
     (async () => {
-      const [savedSessions, savedActiveId, savedLogs] = await Promise.all([
+      const hydrationResults = await Promise.allSettled([
         idb.get('sessions', null),
         idb.get('activeSessionId', null),
         idb.get('dbgLogs', null)
       ]);
+      const readHydratedValue = (result, key) => {
+        if (result.status === 'fulfilled') return result.value;
+        pushDbgLog({
+          kind: 'system',
+          level: 'warn',
+          service: 'session-storage',
+          keyId: 'system',
+          keyLabel: 'Session Storage',
+          model: 'deterministic',
+          role: 'HYDRATE',
+          status: 'FAILED',
+          durationMs: 0,
+          summary: `Could not restore ${key}: ${redactSecrets(String(result.reason?.message || result.reason || 'Unknown storage error')).slice(0, 180)}`,
+          requestPreview: '',
+          responsePreview: ''
+        });
+        return null;
+      };
+      const savedSessions = readHydratedValue(hydrationResults[0], 'sessions');
+      const savedActiveId = readHydratedValue(hydrationResults[1], 'active session');
+      const savedLogs = readHydratedValue(hydrationResults[2], 'debug logs');
       if (Array.isArray(savedSessions) && savedSessions.length) {
         state.sessions = savedSessions;
         if (savedActiveId && savedSessions.some((s) => s.id === savedActiveId)) {
@@ -8700,7 +9451,8 @@ You can:
       clearInterval(dbgTimer);
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('message', onLiveEvtMessage);
-      revokeLiveBlobs();
+      ctx.dom.codeEditor.removeEventListener('click', onEditorClick);
+      ctx.dom.codeEditor.removeEventListener('scroll', onEditorScroll);
       state.abortController?.abort();
       clearGhost();
       clearNes();
