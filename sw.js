@@ -1,6 +1,6 @@
-/* Aurelia Code — Service Worker (v52) */
+/* Aurelia Code — Service Worker (v59) */
 
-const CACHE_NAME = 'aurelia-editor-v52';
+const CACHE_NAME = 'aurelia-editor-v59';
 
 const APP_SHELL = [
   './',
@@ -12,6 +12,15 @@ const APP_SHELL = [
   './plugins.json',
   './favicon.svg'
 ];
+
+const cacheResponse = async (request, response) => {
+  try {
+    const cache = await caches.open(CACHE_NAME);
+    await cache.put(request, response.clone());
+  } catch (error) {
+    console.warn('[Aurelia SW] Cache update failed:', error);
+  }
+};
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -62,17 +71,16 @@ self.addEventListener('fetch', (event) => {
         if (cached) {
           event.waitUntil(
             fetch(request)
-              .then((res) => (res && res.ok ? caches.open(CACHE_NAME).then((c) => c.put('./index.html', res)) : null))
+              .then(async (res) => {
+                if (res && res.ok) await cacheResponse(new URL('./index.html', self.registration.scope), res);
+              })
               .catch(() => {})
           );
           return cached;
         }
         try {
           const res = await fetch(request);
-          if (res && res.ok) {
-            const cache = await caches.open(CACHE_NAME);
-            cache.put('./index.html', res.clone());
-          }
+          if (res && res.ok) await cacheResponse(new URL('./index.html', self.registration.scope), res);
           return res;
         } catch {
           return new Response('Aurelia Code is offline and the app shell is not cached yet.', {
@@ -94,10 +102,7 @@ self.addEventListener('fetch', (event) => {
       if (cached) return cached;
       try {
         const res = await fetch(request);
-        if (res && res.ok && res.type === 'basic') {
-          const cache = await caches.open(CACHE_NAME);
-          cache.put(request, res.clone());
-        }
+        if (res && res.ok && res.type === 'basic') await cacheResponse(request, res);
         return res;
       } catch {
         return new Response('Offline and not cached', { status: 503, statusText: 'Service Unavailable' });

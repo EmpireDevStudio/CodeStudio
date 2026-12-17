@@ -15,6 +15,7 @@ export const STORAGE_KEYS = Object.freeze({
   VFS: 'aurelia.vfs.v1',
   SETTINGS: 'aurelia.settings.v1',
   SESSION: 'aurelia.session.v1',
+  PENDING_NATIVE_SESSION: 'aurelia.session.pending-native.v1',
   PLUGINS: 'aurelia.plugins.v1',
   INSTALL_DISMISSED: 'aurelia.install.dismissedAt',
   PLUGIN_PREFIX: 'aurelia.plugin.'
@@ -84,7 +85,7 @@ const detectLanguage = (p = '') => ({
 const debounce = (fn, ms = 250) => {
   let t;
   const debounced = (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
-  debounced.flush = (...args) => { clearTimeout(t); fn(...args); };
+  debounced.flush = (...args) => { clearTimeout(t); return fn(...args); };
   debounced.cancel = () => clearTimeout(t);
   return debounced;
 };
@@ -199,8 +200,10 @@ const NativeHandleStore = {
         tx.onerror = () => reject(tx.error || new Error('IndexedDB handle save failed.'));
         tx.onabort = () => reject(tx.error || new Error('IndexedDB handle save was aborted.'));
       });
+      return true;
     } catch (err) {
       console.warn('[Storage] Failed saving local folder handle:', err);
+      return false;
     } finally {
       db?.close();
     }
@@ -348,14 +351,21 @@ class StorageService {
     this.writeJson(STORAGE_KEYS.SETTINGS, this.settings);
     this.events.emit('settings:changed', this.settings);
   }
-  saveSession(session) { this.writeJson(STORAGE_KEYS.SESSION, session); }
-  loadSession() {
-    const s = this.readJson(STORAGE_KEYS.SESSION, { openTabs: [], activeFile: null, expandedFolders: ['src', 'plugins'] });
+  saveSession(session) { return this.writeJson(STORAGE_KEYS.SESSION, session); }
+  loadSession(sessionOverride = undefined) {
+    const s = sessionOverride === undefined
+      ? this.readJson(STORAGE_KEYS.SESSION, { openTabs: [], activeFile: null, expandedFolders: ['src', 'plugins'] })
+      : sessionOverride;
     if (!s || typeof s !== 'object') return { openTabs: [], activeFile: null, expandedFolders: [] };
     return {
       openTabs: Array.isArray(s.openTabs) ? s.openTabs : [],
       activeFile: typeof s.activeFile === 'string' ? s.activeFile : null,
-      expandedFolders: Array.isArray(s.expandedFolders) ? s.expandedFolders : []
+      expandedFolders: Array.isArray(s.expandedFolders) ? s.expandedFolders : [],
+      drafts: Array.isArray(s.drafts) ? s.drafts : [],
+      tabState: Array.isArray(s.tabState) ? s.tabState : [],
+      previewingFiles: Array.isArray(s.previewingFiles) ? s.previewingFiles : [],
+      workspace: s.workspace && typeof s.workspace === 'object' && !Array.isArray(s.workspace) ? s.workspace : null,
+      view: s.view && typeof s.view === 'object' && !Array.isArray(s.view) ? s.view : null
     };
   }
   getRaw(key, fallback = null) {
@@ -621,9 +631,9 @@ class FileSystemManager {
     const handle = await window.showDirectoryPicker({ id: 'aurelia-root', mode: 'readwrite' });
     const perm = await handle.requestPermission({ mode: 'readwrite' });
     if (perm !== 'granted') throw new Error('Folder read/write permission denied.');
-    await NativeHandleStore.save(handle);
+    const handleSaved = await NativeHandleStore.save(handle);
     await this.#activateNativeHandle(handle);
-    return { fallbackNeeded: false, name: handle.name };
+    return { fallbackNeeded: false, name: handle.name, handleSaved };
   }
 
   async importFallbackFileList(fileList) {
@@ -964,6 +974,8 @@ class UIManager {
     this.previewErrors = [];
     this.lastPreviewHtml = '';
     this.lastLineCount = 0;
+    this.sessionSaveWarningShown = false;
+    this.restoredViewState = null;
     this.expandedFolders = new Set(['src', 'plugins']);
     this.openMenuId = null;
 
@@ -987,7 +999,7 @@ class UIManager {
     this.#bindEvents();
     this.#initBottomBuiltins();
     this.#applySettings(this.app.storage.settings);
-    this.saveSessionDebounced = debounce(() => this.#persistSession(), 200);
+    this.saveSessionDebounced = debounce(() => this.#persistSession(), 300);
     this.autoSaveDebounced = debounce(() => {
       if (this.app.storage.settings.autoSave && this.activeFile && this.tabs.get(this.activeFile)?.dirty) this.saveActiveFile(true);
     }, this.app.storage.settings.autoSaveDelay || 600);
@@ -1105,9 +1117,14 @@ class UIManager {
       }
     });
 
+    const flushSession = () => this.saveSessionDebounced?.flush?.();
     window.addEventListener('beforeunload', (e) => {
-      this.saveSessionDebounced.flush?.();
-      if ([...this.tabs.values()].some((t) => t.dirty)) { e.preventDefault(); e.returnValue = ''; }
+      flushSession();
+      if (this.hasUnsavedChanges()) { e.preventDefault(); e.returnValue = ''; }
+    });
+    window.addEventListener('pagehide', flushSession);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushSession();
     });
 
     this.#initResizer(this.el.resizerLeft, 'left');
@@ -1121,11 +1138,17 @@ class UIManager {
 
     this.el.btnReconnectFolder.onclick = async () => {
       try {
+        if (this.hasUnsavedChanges()) {
+          this.toast('Save or close unsaved tabs before reconnecting to another folder.', 'error');
+          return;
+        }
+        this.app.isReconnectingNativeFolder = true;
         if (await this.app.fs.reconnectPendingDirectory()) {
           this.el.btnReconnectFolder.classList.add('hidden');
           this.toast(`Connected to local folder: ${this.app.fs.workspaceName}`, 'gold');
         }
       } catch (err) { if (err?.name !== 'AbortError') this.toast(err.message, 'error'); }
+      finally { this.app.isReconnectingNativeFolder = false; }
     };
 
     this.el.btnTogglePreview.onclick = () => this.togglePreview();
@@ -1147,10 +1170,17 @@ class UIManager {
       this.#syncLineNumbers();
       this.#updateCursorStatus();
       this.autoSaveDebounced();
+      this.saveSessionDebounced?.();
       this.app.events.emit('editor:change', { path: this.activeFile, value: ta.value });
     });
-    ta.addEventListener('scroll', () => { this.el.lineNumbers.scrollTop = ta.scrollTop; }, { passive: true });
-    ['click', 'keyup'].forEach((ev) => ta.addEventListener(ev, () => this.#updateCursorStatus()));
+    ta.addEventListener('scroll', () => {
+      this.el.lineNumbers.scrollTop = ta.scrollTop;
+      this.saveSessionDebounced?.();
+    }, { passive: true });
+    ['click', 'keyup', 'select'].forEach((ev) => ta.addEventListener(ev, () => {
+      this.#updateCursorStatus();
+      this.saveSessionDebounced?.();
+    }));
 
     ta.addEventListener('keydown', (e) => {
       this.app.events.emit('editor:keydown', { event: e, path: this.activeFile });
@@ -1293,6 +1323,7 @@ class UIManager {
     };
     const persistSidebarWidth = () => {
       if (target === 'left') this.app.storage.updateSettings({ sidebarWidth: this.app.storage.settings.sidebarWidth });
+      this.saveSessionDebounced?.();
     };
 
     handle.addEventListener('pointerdown', (e) => {
@@ -1618,7 +1649,12 @@ class UIManager {
     if (this.activeFile === clean && this.tabs.has(clean) && !targetLine) return;
 
     const prevTab = this.activeFile ? this.tabs.get(this.activeFile) : null;
-    if (prevTab) { prevTab.scrollTop = this.el.codeEditor.scrollTop; prevTab.scrollLeft = this.el.codeEditor.scrollLeft; }
+    if (prevTab) {
+      prevTab.scrollTop = this.el.codeEditor.scrollTop;
+      prevTab.scrollLeft = this.el.codeEditor.scrollLeft;
+      prevTab.selectionStart = this.el.codeEditor.selectionStart;
+      prevTab.selectionEnd = this.el.codeEditor.selectionEnd;
+    }
 
     if (!this.tabs.has(clean)) {
       let content;
@@ -1835,6 +1871,7 @@ class UIManager {
     const next = force !== undefined ? force : !this.previewingFiles.has(this.activeFile);
     if (next) this.previewingFiles.add(this.activeFile); else this.previewingFiles.delete(this.activeFile);
     await this.#renderActiveEditor();
+    this.saveSessionDebounced?.();
   }
 
   async #renderActiveEditor() {
@@ -1861,6 +1898,11 @@ class UIManager {
     this.el.codeEditor.value = tab.content;
     this.el.codeEditor.scrollTop = tab.scrollTop || 0;
     this.el.codeEditor.scrollLeft = tab.scrollLeft || 0;
+    if (Number.isFinite(tab.selectionStart)) {
+      const start = Math.max(0, Math.min(tab.selectionStart, tab.content.length));
+      const end = Math.max(start, Math.min(Number(tab.selectionEnd) || start, tab.content.length));
+      this.el.codeEditor.setSelectionRange(start, end);
+    }
     this.#syncLineNumbers();
     this.#updateCursorStatus();
     this.el.statusLang.textContent = detectLanguage(tab.path);
@@ -1939,9 +1981,27 @@ class UIManager {
       .then(() => this.app.fs.writeFile(tab.path, snapshot, 'user'));
     tab.savePromise = savePromise;
     try {
-      await savePromise;
-      tab.savedContent = snapshot;
-      tab.dirty = tab.content !== snapshot;
+      const savedContent = await savePromise;
+      if (tab.content === snapshot && savedContent !== snapshot) {
+        tab.content = savedContent;
+        if (this.activeFile === tab.path) {
+          const start = this.el.codeEditor.selectionStart;
+          const end = this.el.codeEditor.selectionEnd;
+          const scrollTop = this.el.codeEditor.scrollTop;
+          const scrollLeft = this.el.codeEditor.scrollLeft;
+          this.el.codeEditor.value = savedContent;
+          this.el.codeEditor.setSelectionRange(
+            Math.min(start, savedContent.length),
+            Math.min(end, savedContent.length)
+          );
+          this.el.codeEditor.scrollTop = scrollTop;
+          this.el.codeEditor.scrollLeft = scrollLeft;
+          this.#syncLineNumbers();
+          this.#updateCursorStatus();
+        }
+      }
+      tab.savedContent = savedContent;
+      tab.dirty = tab.content !== savedContent;
       return tab.dirty;
     } finally {
       if (tab.savePromise === savePromise) delete tab.savePromise;
@@ -1956,8 +2016,13 @@ class UIManager {
     try { newerEditsRemain = await this.#saveTabSnapshot(tab); }
     catch (err) { this.toast(`Save failed: ${err.message}`, 'error'); return; }
     this.renderTabs();
+    this.saveSessionDebounced?.();
     this.app.events.emit('editor:save', { path: tab.path });
     if (!silent) this.toast(newerEditsRemain ? `Saved ${tab.path}; newer edits remain unsaved` : `Saved ${tab.path}`, 'gold');
+  }
+
+  hasUnsavedChanges() {
+    return [...this.tabs.values()].some((tab) => tab.dirty);
   }
 
   async saveAllFiles() {
@@ -1978,6 +2043,7 @@ class UIManager {
       failed ? `${failed} failed` : ''
     ].filter(Boolean).join(', ');
     this.toast(status || 'All files already saved', failed ? 'error' : 'gold');
+    this.saveSessionDebounced?.();
   }
 
   async handleFsChanged(evt) {
@@ -2012,6 +2078,7 @@ class UIManager {
       if (touched) { await this.#renderActiveEditor(); this.renderTabs(); }
     }
     this.renderTree();
+    this.saveSessionDebounced?.();
   }
 
   #syncLineNumbers() {
@@ -2036,16 +2103,99 @@ class UIManager {
   }
 
   #persistSession() {
-    this.app.storage.saveSession({ openTabs: [...this.tabs.keys()], activeFile: this.activeFile, expandedFolders: [...this.expandedFolders] });
+    const activeTab = this.activeFile ? this.tabs.get(this.activeFile) : null;
+    if (activeTab) {
+      activeTab.scrollTop = this.el.codeEditor.scrollTop;
+      activeTab.scrollLeft = this.el.codeEditor.scrollLeft;
+      activeTab.selectionStart = this.el.codeEditor.selectionStart;
+      activeTab.selectionEnd = this.el.codeEditor.selectionEnd;
+    }
+
+    const styles = getComputedStyle(document.documentElement);
+    const saved = this.app.storage.saveSession({
+      openTabs: [...this.tabs.keys()],
+      activeFile: this.activeFile,
+      expandedFolders: [...this.expandedFolders],
+      drafts: [...this.tabs.values()]
+        .filter((tab) => tab.dirty)
+        .map((tab) => ({ path: tab.path, content: tab.content })),
+      tabState: [...this.tabs.values()].map((tab) => ({
+        path: tab.path,
+        scrollTop: Number(tab.scrollTop) || 0,
+        scrollLeft: Number(tab.scrollLeft) || 0,
+        selectionStart: Number.isFinite(tab.selectionStart) ? tab.selectionStart : null,
+        selectionEnd: Number.isFinite(tab.selectionEnd) ? tab.selectionEnd : null
+      })),
+      previewingFiles: [...this.previewingFiles],
+      workspace: {
+        mode: this.app.fs.mode,
+        name: this.app.fs.workspaceName,
+        identity: this.app.fs.getWorkspaceIdentity()
+      },
+      view: {
+        activeSidebarTab: this.activeSidebarTab,
+        activeBottomTab: this.activeBottomTab,
+        activeRightPluginTab: this.activeRightPluginTab,
+        bottomPanelVisible: !this.el.bottomPanel.classList.contains('hidden'),
+        rightPanelVisible: !this.el.paneRightPlugin.classList.contains('hidden'),
+        rightPanelWidth: parseFloat(styles.getPropertyValue('--right-panel-width')) || 280,
+        bottomPanelHeight: parseFloat(styles.getPropertyValue('--bottom-panel-height')) || 165
+      }
+    });
+    if (!saved && !this.sessionSaveWarningShown) {
+      this.sessionSaveWarningShown = true;
+      this.toast('Session recovery could not be saved. Browser storage may be full or unavailable.', 'error');
+    } else if (saved) {
+      this.sessionSaveWarningShown = false;
+    }
+    return saved;
   }
 
-  async restoreSession() {
-    const s = this.app.storage.loadSession();
-    if (Array.isArray(s.expandedFolders)) this.expandedFolders = new Set(s.expandedFolders.filter((f) => typeof f === 'string' && f));
-    const openTabs = (Array.isArray(s.openTabs) ? s.openTabs : []).filter((p) => typeof p === 'string' && p);
+  async restoreSession(sessionOverride = undefined) {
+    const s = this.app.storage.loadSession(sessionOverride);
+    const cleanStoredPath = (path) => {
+      if (typeof path !== 'string' || !path) return null;
+      try {
+        const clean = normalizePath(path);
+        return clean === path ? clean : null;
+      } catch {
+        return null;
+      }
+    };
+    if (Array.isArray(s.expandedFolders)) {
+      this.expandedFolders = new Set(s.expandedFolders.map(cleanStoredPath).filter(Boolean));
+    }
+    const drafts = new Map((Array.isArray(s.drafts) ? s.drafts : [])
+      .filter((draft) => draft && cleanStoredPath(draft.path) && typeof draft.content === 'string')
+      .map((draft) => [cleanStoredPath(draft.path), draft.content]));
+    const tabState = new Map((Array.isArray(s.tabState) ? s.tabState : [])
+      .filter((tab) => tab && cleanStoredPath(tab.path))
+      .map((tab) => [cleanStoredPath(tab.path), tab]));
+    this.previewingFiles = new Set((Array.isArray(s.previewingFiles) ? s.previewingFiles : [])
+      .map(cleanStoredPath)
+      .filter((path) => path && PREVIEWABLE_EXTS.has(extOf(path))));
+    this.restoredViewState = s.view;
+    let recoveredDrafts = 0;
+    const openTabs = (Array.isArray(s.openTabs) ? s.openTabs : []).map(cleanStoredPath).filter(Boolean);
     for (const p of openTabs.slice(0, 20)) {
       if (await this.app.fs.exists(p)) {
-        try { const content = await this.app.fs.readFile(p); this.tabs.set(p, { path: p, content, savedContent: content, dirty: false }); }
+        try {
+          const savedContent = await this.app.fs.readFile(p);
+          const draft = drafts.get(p);
+          const content = typeof draft === 'string' ? draft : savedContent;
+          const state = tabState.get(p) || {};
+          if (content !== savedContent) recoveredDrafts++;
+          this.tabs.set(p, {
+            path: p,
+            content,
+            savedContent,
+            dirty: content !== savedContent,
+            scrollTop: Math.max(0, Number(state.scrollTop) || 0),
+            scrollLeft: Math.max(0, Number(state.scrollLeft) || 0),
+            selectionStart: Number.isFinite(state.selectionStart) ? state.selectionStart : null,
+            selectionEnd: Number.isFinite(state.selectionEnd) ? state.selectionEnd : null
+          });
+        }
         catch { /* skip */ }
       }
     }
@@ -2054,6 +2204,38 @@ class UIManager {
     else if (await this.app.fs.exists('README.md')) await this.openFile('README.md');
     else if (this.app.fs.listPaths()[0]) await this.openFile(this.app.fs.listPaths()[0]);
     this.renderTree();
+    if (recoveredDrafts) {
+      this.toast(`Recovered unsaved changes in ${recoveredDrafts} file${recoveredDrafts === 1 ? '' : 's'}.`, 'gold');
+    }
+  }
+
+  restoreViewState() {
+    const view = this.restoredViewState;
+    if (!view) return;
+    const root = document.documentElement.style;
+    const rightWidth = Number(view.rightPanelWidth);
+    const bottomHeight = Number(view.bottomPanelHeight);
+    if (Number.isFinite(rightWidth)) root.setProperty('--right-panel-width', `${Math.min(640, Math.max(180, rightWidth))}px`);
+    if (Number.isFinite(bottomHeight)) root.setProperty('--bottom-panel-height', `${Math.min(800, Math.max(70, bottomHeight))}px`);
+
+    if (typeof view.activeBottomTab === 'string' && this.bottomTabs.has(view.activeBottomTab)) {
+      this.activeBottomTab = view.activeBottomTab;
+    } else {
+      this.activeBottomTab = 'console';
+    }
+    this.toggleBottomPanel(view.bottomPanelVisible === true);
+
+    if (typeof view.activeSidebarTab === 'string' && this.sidebarTabs.has(view.activeSidebarTab)) {
+      this.switchSidebarTab(view.activeSidebarTab);
+    } else {
+      this.switchSidebarTab('explorer');
+    }
+
+    if (typeof view.activeRightPluginTab === 'string' && this.rightPluginTabs.has(view.activeRightPluginTab)) {
+      this.activeRightPluginTab = view.activeRightPluginTab;
+    }
+    this.toggleRightPluginPane(view.rightPanelVisible === true && this.rightPluginTabs.size > 0);
+    this.saveSessionDebounced();
   }
 
   openFindBar() {
@@ -2182,6 +2364,7 @@ class UIManager {
     this.el.resizerBottom.classList.toggle('hidden', !show);
     if (show) this.#renderBottomPanel(); else this.el.codeEditor.focus();
     this.resizerAriaRefresh.bottom?.();
+    this.saveSessionDebounced?.();
   }
   openBottomTab(id) { this.activeBottomTab = id; this.toggleBottomPanel(true); }
 
@@ -2203,7 +2386,7 @@ class UIManager {
       const btn = document.createElement('button');
       btn.className = `bottom-tab ${tab.id === this.activeBottomTab ? 'active' : ''}`;
       btn.textContent = tab.title;
-      btn.onclick = () => { this.activeBottomTab = tab.id; this.#renderBottomPanel(); };
+      btn.onclick = () => { this.activeBottomTab = tab.id; this.#renderBottomPanel(); this.saveSessionDebounced?.(); };
       this.el.bottomTabs.appendChild(btn);
     }
     const curr = this.bottomTabs.get(this.activeBottomTab) || this.bottomTabs.get('console');
@@ -2216,6 +2399,7 @@ class UIManager {
     this.el.resizerRight.classList.toggle('hidden', !show);
     if (show) this.renderRightPluginPane();
     this.resizerAriaRefresh.right?.();
+    this.saveSessionDebounced?.();
   }
 
   renderRightPluginPane() {
@@ -2235,7 +2419,7 @@ class UIManager {
       const btn = document.createElement('button');
       btn.className = `bottom-tab ${tab.id === this.activeRightPluginTab ? 'active' : ''}`;
       btn.textContent = tab.title;
-      btn.onclick = () => { this.activeRightPluginTab = tab.id; this.renderRightPluginPane(); };
+      btn.onclick = () => { this.activeRightPluginTab = tab.id; this.renderRightPluginPane(); this.saveSessionDebounced?.(); };
       this.el.rightPluginTabs.appendChild(btn);
 
       let host = this.rightTabHosts.get(tab.id);
@@ -2284,6 +2468,7 @@ class UIManager {
       t.render(this.el.sidebarPluginHost);
     }
     this.renderSidebarTabs();
+    this.saveSessionDebounced?.();
   }
 
   openPalette(prefix = '') { this.el.palette.classList.remove('hidden'); this.el.paletteInput.value = prefix; this.el.paletteInput.focus(); this.#renderPalette(); }
@@ -2428,7 +2613,22 @@ class PluginManager {
   constructor(app) {
     this.app = app;
     this.loaded = new Map();
-    this.registry = this.app.storage.readJson(STORAGE_KEYS.PLUGINS, []);
+    const storedRegistry = this.app.storage.readJson(STORAGE_KEYS.PLUGINS, []);
+    const validEntries = Array.isArray(storedRegistry)
+      ? storedRegistry.filter((entry) =>
+          entry && typeof entry === 'object' &&
+          typeof entry.id === 'string' && /^[\w.-]{1,64}$/.test(entry.id) &&
+          ((entry.type === 'url' && typeof entry.url === 'string' && entry.url.length <= 2048) ||
+            (entry.type === 'code' && typeof entry.code === 'string' && entry.code.length <= 2 * 1024 * 1024))
+        )
+      : [];
+    this.registry = [...new Map(validEntries.map((entry) => [entry.id, {
+      ...entry,
+      enabled: entry.enabled !== false
+    }])).values()];
+    if (!Array.isArray(storedRegistry) || this.registry.length !== storedRegistry.length) {
+      this.app.storage.writeJson(STORAGE_KEYS.PLUGINS, this.registry);
+    }
     this.#bindPluginFileInput();
   }
 
@@ -2458,8 +2658,9 @@ class PluginManager {
       const resp = await fetch('./plugins.json');
       if (resp.ok) {
         const data = await resp.json();
-        const urls = Array.isArray(data) ? data : data.plugins || [];
+        const urls = Array.isArray(data) ? data : Array.isArray(data?.plugins) ? data.plugins : [];
         for (const url of urls) {
+          if (typeof url !== 'string' || !url.trim()) continue;
           await this.loadFromUrl(url, { persist: false }).catch((e) => this.app.ui.logOutput(`Manifest plugin error (${url}): ${e.message}`));
         }
       }
@@ -2480,9 +2681,9 @@ class PluginManager {
   async loadFromUrl(url, { persist = true } = {}) {
     let u;
     try { u = new URL(url, window.location.href); } catch { throw new Error('Invalid plugin URL.'); }
-    if (!/^(https?|blob):/.test(u.protocol)) throw new Error(`Unsupported plugin URL protocol "${u.protocol}" — use http(s).`);
-    const resolved = u.href;
-    const mod = await import(/* @vite-ignore */ `${resolved}${resolved.includes('?') ? '&' : '?'}v=${Date.now()}`);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error(`Unsupported plugin URL protocol "${u.protocol}" — use http(s).`);
+    u.searchParams.set('v', String(Date.now()));
+    const mod = await import(/* @vite-ignore */ u.href);
     const def = mod.default || mod.plugin;
     const id = await this.register(def, { source: url });
     if (persist) this.#upsertRegistry({ id, name: def.name || id, type: 'url', url, enabled: true });
@@ -2661,12 +2862,13 @@ export default {
 
 2. VERIFIED AI ACCESS (ctx.ai — Built-In Benchmark Gateway):
 ---------------------------------------------------------------------
-const models = ctx.ai.listModels();       // Quality-ranked verified PASS models
-const best   = ctx.ai.getBestModel();     // Highest-ranked verified model or null
+const models = ctx.ai.listModels();       // Favorites first, then quality-ranked verified PASS models
+const best   = ctx.ai.getBestModel();     // Favorite model first, otherwise highest-ranked model, or null
 const reply  = await ctx.ai.complete('Explain this code', { system: '...', attachments: [...] });
 const chat   = await ctx.ai.chat({ modelId, serviceId, messages, attachments, attachmentMode, maxTokens, signal });
 if (chat.requestId) ctx.ai.recordFeedback(chat.requestId, 'helpful'); // optional local quality signal
 const off    = ctx.ai.onModelsUpdated((catalog) => { ... });
+const offFavorites = ctx.ai.onFavoritesUpdated((favoriteModelKeys) => { ... });
 ctx.ai.openBenchmark();                   // Opens AI Benchmark if no models verified yet
 
 AI usage insights automatically aggregate local timing, result, input/output-size and error metrics.
@@ -2717,6 +2919,9 @@ ctx.storage.clearAll();                   // Wipes ALL keys for this plugin (ide
 
 class AureliaEditor {
   constructor() {
+    this.restoringInitialWorkspace = false;
+    this.isReconnectingNativeFolder = false;
+    this.pendingNativeSessionRestore = false;
     this.events = new EventBus();
     this.storage = new StorageService(this.events);
     this.fs = new FileSystemManager(this.events, this.storage);
@@ -2738,7 +2943,7 @@ class AureliaEditor {
         'app:ready', 'fs:ready', 'fs:changed', 'editor:open', 'editor:change',
         'editor:save', 'editor:close', 'editor:cursor', 'editor:keydown',
         'settings:changed', 'storage:changed', 'plugin:loaded', 'plugin:unloaded',
-        'preview:error', 'overlay:closed', 'ai-benchmark:updated'
+        'preview:error', 'overlay:closed', 'ai-benchmark:updated', 'ai-favorites:updated'
       ],
       hooks: ['file:beforeSave']
     };
@@ -2972,7 +3177,15 @@ class AureliaEditor {
 
   #registerCoreCommandsAndMenus() {
     const openFolderFlow = async () => {
-      try { const res = await this.fs.openNativeDirectory(); if (res.fallbackNeeded) this.ui.el.folderFallbackInput.click(); }
+      if (this.ui.hasUnsavedChanges()) {
+        this.ui.toast('Save or close unsaved tabs before opening another folder.', 'error');
+        return;
+      }
+      try {
+        const res = await this.fs.openNativeDirectory();
+        if (res.fallbackNeeded) this.ui.el.folderFallbackInput.click();
+        else if (!res.handleSaved) this.ui.toast('Folder opened, but its reconnect handle could not be saved. It may need to be reopened after refresh.', 'error');
+      }
       catch (err) { if (err.name !== 'AbortError') this.ui.toast(err.message, 'error'); }
     };
     const refreshFolderFlow = async () => {
@@ -3137,6 +3350,7 @@ class AureliaEditor {
       {
         label: 'Reset Virtual Workspace',
         onClick: async () => {
+          if (this.ui.hasUnsavedChanges()) return this.ui.toast('Save or close unsaved tabs before resetting the workspace.', 'error');
           if (await this.ui.confirm({ title: 'Reset Workspace', message: 'Restore starter virtual workspace?', confirmLabel: 'Reset' })) {
             this.fs.resetVirtualWorkspace();
             this.ui.el.btnReconnectFolder.classList.add('hidden');
@@ -3240,9 +3454,18 @@ class AureliaEditor {
     document.getElementById('empty-open-folder').onclick = openFolderFlow;
     document.getElementById('btn-export-ws').onclick = exportWorkspaceFlow;
     document.getElementById('btn-refresh-folder').onclick = refreshFolderFlow;
-    document.getElementById('btn-collapse-all').onclick = () => { this.ui.expandedFolders.clear(); this.ui.renderTree(); };
+    document.getElementById('btn-collapse-all').onclick = () => {
+      this.ui.expandedFolders.clear();
+      this.ui.renderTree();
+      this.ui.saveSessionDebounced?.();
+    };
     this.ui.el.folderFallbackInput.onchange = async (e) => {
       if (e.target.files?.length) {
+        if (this.ui.hasUnsavedChanges()) {
+          this.ui.toast('Save or close unsaved tabs before importing another folder.', 'error');
+          e.target.value = '';
+          return;
+        }
         try {
           const { skippedFiles } = await this.fs.importFallbackFileList(e.target.files);
           if (skippedFiles.length) {
@@ -3430,7 +3653,7 @@ class AureliaEditor {
     this.commands.onError = (id, err) => this.ui.toast(err?.message || `Command "${id}" failed`, 'error');
 
     this.events.on('fs:changed', (evt) => this.ui.handleFsChanged(evt));
-    this.events.on('fs:ready', () => {
+    this.events.on('fs:ready', ({ mode, workspaceName } = {}) => {
       this.ui.autoSaveDebounced.cancel();
       this.ui.tabs.clear();
       this.ui.previewingFiles.clear();
@@ -3438,22 +3661,93 @@ class AureliaEditor {
       this.ui.updateWorkspaceHeader();
       this.ui.renderTree();
       this.ui.renderTabs();
-      const first = this.fs.listPaths()[0];
-      if (first) this.ui.openFile(first);
+      if (!this.restoringInitialWorkspace) {
+        if (mode === 'native' && this.pendingNativeSessionRestore) {
+          const pending = this.storage.readJson(STORAGE_KEYS.PENDING_NATIVE_SESSION, null);
+          if (this.isReconnectingNativeFolder && pending?.workspaceName === workspaceName && pending.session) {
+            this.pendingNativeSessionRestore = false;
+            void this.ui.restoreSession(pending.session).then(() => {
+              if (this.ui.saveSessionDebounced?.flush?.()) {
+                this.storage.removeRaw(STORAGE_KEYS.PENDING_NATIVE_SESSION);
+              } else {
+                this.pendingNativeSessionRestore = true;
+                this.ui.toast('Native folder recovery was not saved; its recovery copy has been kept.', 'error');
+              }
+            }).catch((err) => {
+              this.pendingNativeSessionRestore = true;
+              this.ui.toast(`Native folder session recovery failed: ${err?.message || String(err)}`, 'error');
+            });
+            return;
+          }
+          this.pendingNativeSessionRestore = false;
+          this.storage.removeRaw(STORAGE_KEYS.PENDING_NATIVE_SESSION);
+        }
+        const first = this.fs.listPaths()[0];
+        if (first) this.ui.openFile(first);
+        this.ui.saveSessionDebounced?.();
+      }
     });
 
-    const restored = await this.fs.tryRestoreNativeDirectory();
+    this.restoringInitialWorkspace = true;
+    let restored;
+    try { restored = await this.fs.tryRestoreNativeDirectory(); }
+    finally { this.restoringInitialWorkspace = false; }
     if (restored.status === 'prompt') {
       this.ui.el.btnReconnectFolder.textContent = `Reconnect: ${restored.name}`;
       this.ui.el.btnReconnectFolder.classList.remove('hidden');
     }
 
     this.ui.updateWorkspaceHeader();
-    if (restored.status !== 'connected') await this.ui.restoreSession();
+    let pendingNativeSession = this.storage.readJson(STORAGE_KEYS.PENDING_NATIVE_SESSION, null);
+    if (restored.status === 'prompt') {
+      const currentSession = this.storage.readJson(STORAGE_KEYS.SESSION, null);
+      if (pendingNativeSession && (
+        typeof pendingNativeSession.workspaceName !== 'string' ||
+        !pendingNativeSession.session ||
+        typeof pendingNativeSession.session !== 'object' ||
+        Array.isArray(pendingNativeSession.session) ||
+        pendingNativeSession.workspaceName !== restored.name
+      )) {
+        this.storage.removeRaw(STORAGE_KEYS.PENDING_NATIVE_SESSION);
+        pendingNativeSession = null;
+      }
+      const savedWorkspace = currentSession?.workspace;
+      const belongsToPendingFolder = !savedWorkspace ||
+        (savedWorkspace.mode === 'native' && (!savedWorkspace.name || savedWorkspace.name === restored.name));
+      if (!pendingNativeSession && currentSession && belongsToPendingFolder) {
+        const preserved = this.storage.writeJson(STORAGE_KEYS.PENDING_NATIVE_SESSION, {
+          workspaceName: restored.name,
+          session: currentSession
+        });
+        if (!preserved) {
+          this.ui.toast('Could not preserve the native folder session. Browser storage may be full or unavailable.', 'error');
+        }
+      }
+      const pending = this.storage.readJson(STORAGE_KEYS.PENDING_NATIVE_SESSION, null);
+      this.pendingNativeSessionRestore = Boolean(pending?.workspaceName === restored.name && pending.session);
+      const useCurrentWorkspaceSession = currentSession?.workspace?.mode === 'virtual';
+      await this.ui.restoreSession(useCurrentWorkspaceSession ? currentSession : {
+        openTabs: [],
+        activeFile: null,
+        expandedFolders: ['src', 'plugins']
+      });
+    } else if (restored.status === 'connected' && pendingNativeSession?.workspaceName === this.fs.workspaceName && pendingNativeSession.session) {
+      await this.ui.restoreSession(pendingNativeSession.session);
+      if (this.ui.saveSessionDebounced?.flush?.()) {
+        this.storage.removeRaw(STORAGE_KEYS.PENDING_NATIVE_SESSION);
+      } else {
+        this.pendingNativeSessionRestore = true;
+        this.ui.toast('Native folder recovery was not saved; its recovery copy has been kept.', 'error');
+      }
+    } else {
+      if (pendingNativeSession) this.storage.removeRaw(STORAGE_KEYS.PENDING_NATIVE_SESSION);
+      await this.ui.restoreSession();
+    }
 
     this.ai.init();
     this.pluginMaker.init();
     await this.plugins.restoreAll();
+    this.ui.restoreViewState();
 
     this.#registerServiceWorker();
     this.#consumeLaunchQueue();
@@ -4173,6 +4467,7 @@ class AIBenchmarkService {
       return;
     }
     this.favoriteModelIds = next;
+    this.app.events.emit('ai-favorites:updated', [...next]);
     if (this.state.activeTab === 'passed') this.#updateFilteredTableOnly();
     this.#updateDashboardStats();
   }
@@ -4413,10 +4708,11 @@ class AIBenchmarkService {
 
   createPublicApi() {
     return {
-      listModels: (opts = {}) => this.getVerifiedModelsRanked(opts),
-      getBestModel: (opts = {}) => this.getVerifiedModelsRanked(opts)[0] || null,
+      listModels: (opts = {}) => this.getVerifiedModelsRanked({ ...opts, favoritesFirst: opts.favoritesFirst !== false }),
+      getBestModel: (opts = {}) => this.getVerifiedModelsRanked({ ...opts, favoritesFirst: opts.favoritesFirst !== false })[0] || null,
       getRawCatalog: () => structuredClone(this.app.storage.getRaw(VERIFIED_MODELS_LS_KEY, []) || []),
       onModelsUpdated: (fn) => this.app.events.on('ai-benchmark:updated', fn),
+      onFavoritesUpdated: (fn) => this.app.events.on('ai-favorites:updated', fn),
       chat: (opts = {}) => this.chat({ ...opts, source: 'plugin' }),
       complete: (prompt, opts = {}) => this.chat({ ...opts, prompt, source: 'plugin' }),
       recordFeedback: (requestId, rating) => this.recordUsageFeedback(requestId, rating),
@@ -4425,7 +4721,13 @@ class AIBenchmarkService {
     };
   }
 
-  getVerifiedModelsRanked({ serviceId = null, strictFormatOnly = false, minContextLength = 0 } = {}) {
+  #sortModelsForSelection(models) {
+    return models.slice().sort((a, b) =>
+      Number(b.isFavorite) - Number(a.isFavorite) || b.score - a.score
+    );
+  }
+
+  getVerifiedModelsRanked({ serviceId = null, strictFormatOnly = false, minContextLength = 0, favoritesFirst = false } = {}) {
     const passed = Object.values(this.state.results).filter((r) => r.status === 'PASS' && r.examVersion === BENCHMARK_EXAM_VERSION);
     const out = [];
     for (const r of passed) {
@@ -4438,6 +4740,7 @@ class AIBenchmarkService {
 
       out.push({
         serviceId: r.serviceId, serviceName: r.serviceName, modelId: r.modelId, score: scoreVerifiedModel(r),
+        isFavorite: this.favoriteModelIds.has(`${r.serviceId}::${r.modelId}`),
         baseUrl: r.baseUrl, endpointUrl: r.entrypoint, openaiCompatEndpoint: r.openAICompatUrl,
         protocol: r.protocol, authScheme: r.authScheme, authHeader: r.authHeader, authPrefix: r.authPrefix,
         accountId: r.accountId || '', pingMs: r.pingMs, examMs: r.examMs, strictFormat: Boolean(r.strictFormat),
@@ -4445,7 +4748,8 @@ class AIBenchmarkService {
         keyCount: validKeys.length, verifiedAt: r.verifiedAt
       });
     }
-    return out.sort((a, b) => b.score - a.score);
+    const ranked = out.sort((a, b) => b.score - a.score);
+    return favoritesFirst ? this.#sortModelsForSelection(ranked) : ranked;
   }
 
   syncVerifiedModelsToGlobalStorage() {
@@ -4488,7 +4792,13 @@ class AIBenchmarkService {
   }
 
   async #uploadFileToGeminiFilesApi(apiKey, file, helpers, onStatus) {
-    const safeMime = file.mimeType && !/application\/json|javascript/i.test(file.mimeType) ? file.mimeType : 'text/plain';
+    const normalizeMime = (value) => {
+      const mime = String(value || '').split(';', 1)[0].trim();
+      return mime && /^[\w.+-]+\/[\w.+-]+$/.test(mime) && !/application\/json|javascript/i.test(mime)
+        ? mime
+        : 'text/plain';
+    };
+    const safeMime = normalizeMime(file.mimeType);
     const contentStr = String(file.content ?? '');
     const keyPrint = fastHash(apiKey);
     const cacheKey = `${keyPrint}:${file.name}:${safeMime}:${fastHash(contentStr)}`;
@@ -4501,8 +4811,8 @@ class AIBenchmarkService {
     const boundary = `aurelia_part_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
     const meta = JSON.stringify({ file: { display_name: file.name || 'file.txt' } });
     const body =
-      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n` +
-      `--${boundary}\r\nContent-Type: ${safeMime}; charset=UTF-8\r\n\r\n${contentStr}\r\n--${boundary}--`;
+      `--${boundary}\r\nContent-Type: application/json\r\n\r\n${meta}\r\n` +
+      `--${boundary}\r\nContent-Type: ${safeMime}\r\n\r\n${contentStr}\r\n--${boundary}--`;
 
     try {
       const res = await helpers.fetchJson(
@@ -4512,25 +4822,46 @@ class AIBenchmarkService {
       const uploaded = res?.file;
       if (!uploaded?.uri) return null;
 
-      if (uploaded.state === 'PROCESSING' && uploaded.name) {
-        for (let i = 0; i < 4; i++) {
-          await sleep(800, helpers.externalSignal);
+      let fileState = uploaded.state;
+      if (fileState === 'FAILED') {
+        this.addLog(`[gemini-files] Upload processing failed for ${file.name}; using attachment fallback.`);
+        return null;
+      }
+      if (fileState === 'PROCESSING') {
+        if (!uploaded.name) {
+          this.addLog(`[gemini-files] Upload state unavailable for ${file.name}; using attachment fallback.`);
+          return null;
+        }
+        for (let i = 0; i < 10; i++) {
+          await sleep(1000, helpers.externalSignal);
           const check = await helpers.fetchJson(
             `https://generativelanguage.googleapis.com/v1beta/${uploaded.name}?key=${encodeURIComponent(apiKey)}`,
             { method: 'GET' }
           );
-          if (check?.state === 'ACTIVE') break;
-          if (check?.state === 'FAILED') return null;
+          fileState = check?.state || fileState;
+          if (fileState === 'ACTIVE') break;
+          if (fileState === 'FAILED') {
+            this.addLog(`[gemini-files] Upload processing failed for ${file.name}; using attachment fallback.`);
+            return null;
+          }
+        }
+        if (fileState !== 'ACTIVE') {
+          this.addLog(`[gemini-files] Upload still processing for ${file.name}; using attachment fallback.`);
+          return null;
         }
       }
+      if (fileState !== 'ACTIVE') {
+        this.addLog(`[gemini-files] Upload returned unrecognized state for ${file.name}; using attachment fallback.`);
+        return null;
+      }
 
-      const record = { fileUri: uploaded.uri, mimeType: uploaded.mimeType || safeMime, expiresAt: Date.now() + 45 * 60 * 1000 };
+      const record = { fileUri: uploaded.uri, mimeType: normalizeMime(uploaded.mimeType || safeMime), expiresAt: Date.now() + 45 * 60 * 1000 };
       this.geminiFileUriCache.set(cacheKey, record);
       return record;
     } catch (err) {
       if (err.name === 'AbortError') throw err;
       if (['ACCESS_DENIED', 'AUTH_ERROR', 'BAD_REQUEST', 'CORS_BLOCKED'].includes(err.category)) this.geminiFilesApiDisabled.add(keyPrint);
-      this.addLog(`[gemini-files] Fallback to inline text for ${file.name}: ${err.message}`);
+      this.addLog(`[gemini-files] Upload failed for ${file.name}; preparing a compatible attachment fallback: ${err.message}`);
       return null;
     }
   }
@@ -4544,11 +4875,13 @@ class AIBenchmarkService {
       if (!att || !att.name) continue;
       if (att.base64) {
         parts.push({ text: `Attached file: ${att.name}` });
-        parts.push({ inlineData: { mimeType: att.mimeType || 'application/octet-stream', data: att.base64 } });
+        const inlineMime = String(att.mimeType || 'application/octet-stream').split(';', 1)[0].trim();
+        parts.push({ inlineData: { mimeType: inlineMime || 'application/octet-stream', data: att.base64 } });
         methodUsed = 'inlineData';
         continue;
       }
       const rawContent = String(att.content ?? '');
+      const mimeType = String(att.mimeType || 'text/plain').split(';', 1)[0].trim().toLowerCase();
       if (attachmentMode === 'auto' || attachmentMode === 'filesApi') {
         const uploaded = await this.#uploadFileToGeminiFilesApi(apiKey, att, helpers, onStatus);
         if (uploaded) {
@@ -4558,7 +4891,13 @@ class AIBenchmarkService {
           continue;
         }
       }
-      if (attachmentMode === 'inlineData') {
+      if (attachmentMode === 'auto' && mimeType.startsWith('text/')) {
+        const ext = att.name.includes('.') ? att.name.split('.').pop().toLowerCase() : '';
+        parts.push({ text: `=== FILE: ${att.name} ===\n\`\`\`${ext}\n${rawContent}\n\`\`\`` });
+        methodUsed = 'text';
+        continue;
+      }
+      if (attachmentMode === 'auto' || attachmentMode === 'inlineData') {
         parts.push({ text: `--- ATTACHED FILE: ${att.name} ---` });
         parts.push({ inlineData: { mimeType: 'text/plain', data: utf8ToBase64(rawContent) } });
         methodUsed = 'inlineData';
@@ -4582,7 +4921,7 @@ class AIBenchmarkService {
   }
 
   async chat(opts = {}) {
-    const ranked = this.getVerifiedModelsRanked();
+    const ranked = this.#sortModelsForSelection(this.getVerifiedModelsRanked());
     if (!ranked.length) throw new Error('No verified AI models available. Run AI Benchmark first.');
 
     let primary = null;
@@ -4639,27 +4978,50 @@ class AIBenchmarkService {
             const { parts: attParts, methodUsed } = await this.#prepareGeminiParts(ke.rawKey, attachments, attachmentMode, helpers, opts.onStatus);
             attachmentMethod = methodUsed;
 
-            const contents = [];
-            if (Array.isArray(opts.messages) && opts.messages.length) {
-              for (let i = 0; i < opts.messages.length; i++) {
-                const m = opts.messages[i];
-                if (m.role === 'system') continue;
-                const role = m.role === 'assistant' ? 'model' : 'user';
-                const msgParts = [{ text: String(m.content || '') }];
-                contents.push(i === 0 && role === 'user' && attParts.length ? { role: 'user', parts: [...attParts, ...msgParts] } : { role, parts: msgParts });
+            const buildContents = (parts) => {
+              const contents = [];
+              if (Array.isArray(opts.messages) && opts.messages.length) {
+                let attachmentsAdded = false;
+                for (const m of opts.messages) {
+                  if (m.role === 'system') continue;
+                  const role = m.role === 'assistant' ? 'model' : 'user';
+                  const msgParts = [{ text: String(m.content || '') }];
+                  const includeAttachments = !attachmentsAdded && role === 'user' && parts.length > 0;
+                  contents.push({ role, parts: includeAttachments ? [...parts, ...msgParts] : msgParts });
+                  if (includeAttachments) attachmentsAdded = true;
+                }
+                if (parts.length && !attachmentsAdded) contents.unshift({ role: 'user', parts });
+              } else {
+                contents.push({ role: 'user', parts: [...parts, { text: String(opts.prompt || '') }] });
               }
-            } else {
-              contents.push({ role: 'user', parts: [...attParts, { text: String(opts.prompt || '') }] });
-            }
+              return contents;
+            };
 
             const sysMessages = Array.isArray(opts.messages) ? opts.messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n') : '';
             const sysText = [opts.system || '', sysMessages].filter(Boolean).join('\n\n');
             opts.onStatus?.(`Calling ${svc.name} (${target.modelId})…`);
-            return await svc.infer(ke.rawKey, target.modelId, {
-              contents,
+            const payload = {
+              contents: buildContents(attParts),
               systemInstruction: sysText ? { parts: [{ text: sysText }] } : null,
               temperature
-            }, maxTokens, helpers, ke, target);
+            };
+            try {
+              return await svc.infer(ke.rawKey, target.modelId, payload, maxTokens, helpers, ke, target);
+            } catch (err) {
+              const hasTextFileData = attParts.some((part) =>
+                part.fileData && /^text\/plain(?:;|$)/i.test(String(part.fileData.mimeType || ''))
+              );
+              const rejectedTextMime = /unsupported mime type:\s*text\/plain\b/i.test(String(err?.message || ''));
+              if (attachmentMode !== 'auto' || !hasTextFileData || !rejectedTextMime) throw err;
+
+              const fallback = await this.#prepareGeminiParts(ke.rawKey, attachments, 'text', helpers, opts.onStatus);
+              attachmentMethod = fallback.methodUsed;
+              opts.onStatus?.('Gemini rejected the uploaded text-file MIME type; retrying with text attachments…');
+              return await svc.infer(ke.rawKey, target.modelId, {
+                ...payload,
+                contents: buildContents(fallback.parts)
+              }, maxTokens, helpers, ke, target);
+            }
           }
 
           const attText = this.#formatAttachmentsTextBlock(attachments);
@@ -6794,6 +7156,9 @@ class PluginMakerUI {
     this.app.events.on('ai-benchmark:updated', () => {
       if (this.overlayEl?.isConnected && !this.state.busyMessage) this.#render();
     });
+    this.app.events.on('ai-favorites:updated', () => {
+      if (this.overlayEl?.isConnected && !this.state.busyMessage) this.#render();
+    });
 
     this.app.commands.register({
       id: 'ai.pluginMaker',
@@ -7409,6 +7774,7 @@ ${essentialRef}
   #render() {
     if (!this.overlayEl?.isConnected) { this.overlayEl = null; return; }
     const models = this.app.ai.getVerifiedModelsRanked();
+    const preferredModels = this.app.ai.getVerifiedModelsRanked({ favoritesFirst: true });
     const activeModel = this.#getSelectedModel();
     const isBusy = Boolean(this.state.busyMessage);
 
@@ -7430,10 +7796,10 @@ ${essentialRef}
     const modelOptionsHtml = models.length
       ? [
           `<option value="AUTO" ${this.state.selectedModelKey === 'AUTO' ? 'selected' : ''}>Auto: Highest Quality (${esc(models[0].modelId)} • score ${models[0].score})</option>`,
-          ...models.map((m) => {
+          ...preferredModels.map((m) => {
             const key = `${m.serviceId}::${m.modelId}`;
             const ctxInfo = m.contextLength ? ` • ${Math.round(Number(m.contextLength) / 1000)}K` : '';
-            return `<option value="${esc(key)}" ${this.state.selectedModelKey === key ? 'selected' : ''}>${esc(m.serviceName)}: ${esc(m.modelId)} (score ${m.score}${ctxInfo})</option>`;
+            return `<option value="${esc(key)}" ${this.state.selectedModelKey === key ? 'selected' : ''}>${m.isFavorite ? '★ Favorite · ' : ''}${esc(m.serviceName)}: ${esc(m.modelId)} (score ${m.score}${ctxInfo})</option>`;
           })
         ].join('')
       : `<option value="AUTO">No verified models yet — run AI Benchmark first</option>`;
@@ -7573,7 +7939,7 @@ ${essentialRef}
           <div class="setting-row">
             <span>Gemini File Attachment Method</span>
             <select id="pm-att-mode" class="thin-input" aria-label="Gemini file attachment method" style="width:230px" ${!this.state.attachAppFiles || isBusy ? 'disabled' : ''}>
-              <option value="auto" ${this.state.attachmentMode === 'auto' ? 'selected' : ''}>Auto (Gemini Files API → Inline Fallback)</option>
+              <option value="auto" ${this.state.attachmentMode === 'auto' ? 'selected' : ''}>Auto (Files API → text / inline fallback)</option>
               <option value="inlineData" ${this.state.attachmentMode === 'inlineData' ? 'selected' : ''}>Gemini inlineData Parts</option>
               <option value="text" ${this.state.attachmentMode === 'text' ? 'selected' : ''}>Structured Text Blocks</option>
             </select>
@@ -7921,4 +8287,8 @@ ${essentialRef}
 
 const app = new AureliaEditor();
 window.Aurelia = app;
-app.init().catch((err) => console.error('[Aurelia] boot failed:', err));
+app.init().catch((err) => {
+  console.error('[Aurelia] boot failed:', err);
+  try { app.ui.toast(`Aurelia Code could not finish starting: ${err?.message || String(err)}`, 'error'); }
+  catch { /* the toast host may not be available during a fatal boot error */ }
+});
