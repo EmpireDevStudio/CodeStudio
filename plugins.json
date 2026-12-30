@@ -1,0 +1,8 @@
+{
+  "plugins": [
+    "./plugins/ai-hub-bus.js",
+    "./plugins/plugin-maker.js",
+    "./plugins/welcome-cycle.js",
+    "./plugins/upgrade-cycle-studio.js"
+  ]
+}

@@ -2,10 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0b0b0e" />
   <meta name="color-scheme" content="dark" />
-  <meta name="description" content="Aurelia Code — Ultra-thin dark & gold minimalist code editor with built-in AI benchmarking, Plugin Maker, ES module plugins, and live preview." />
+  <meta name="description" content="Aurelia Code — Ultra-thin dark & gold minimalist code editor with an AI Hub Bus, Plugin Maker, ES module plugins, and live preview." />
   <title>Aurelia Code</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
@@ -28,7 +28,6 @@
           <div class="menu-root" data-menu="view"><button type="button" class="menu-trigger" aria-haspopup="menu" aria-controls="menu-dropdown" aria-expanded="false">View</button></div>
           <div class="menu-root" data-menu="go"><button type="button" class="menu-trigger" aria-haspopup="menu" aria-controls="menu-dropdown" aria-expanded="false">Go</button></div>
           <div class="menu-root" data-menu="settings"><button type="button" class="menu-trigger" aria-haspopup="menu" aria-controls="menu-dropdown" aria-expanded="false">Settings</button></div>
-          <div class="menu-root" data-menu="ai"><button type="button" class="menu-trigger menu-ai-label" aria-haspopup="menu" aria-controls="menu-dropdown" aria-expanded="false">AI</button></div>
           <div class="menu-root" data-menu="plugins"><button type="button" class="menu-trigger menu-plugins-label" aria-haspopup="menu" aria-controls="menu-dropdown" aria-expanded="false">Plugins</button></div>
           <div class="menu-root" data-menu="help"><button type="button" class="menu-trigger" aria-haspopup="menu" aria-controls="menu-dropdown" aria-expanded="false">Help</button></div>
           <div class="menu-plugin-slot" id="menu-plugin-slot"></div>
@@ -138,27 +137,7 @@
             </div>
           </div>
 
-          <div class="editor-empty" id="editor-empty">
-            <div class="empty-monogram">
-              <svg viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="1.4">
-                <polyline points="22 20 10 32 22 44" />
-                <polyline points="42 20 54 32 42 44" />
-                <line x1="36" y1="16" x2="28" y2="48" />
-              </svg>
-            </div>
-            <h1>Aurelia Code</h1>
-            <p>Ultra-thin dark &amp; gold editor with built-in AI benchmarking and Plugin Maker.</p>
-            <div class="empty-actions">
-              <button class="btn-ghost" id="empty-new-file">New File</button>
-              <button class="btn-gold" id="empty-open-folder">Open Folder</button>
-            </div>
-            <div class="empty-shortcuts">
-              <span><kbd>Ctrl+O</kbd> Open Folder</span>
-              <span><kbd>Ctrl+S</kbd> Save</span>
-              <span><kbd>Ctrl+P</kbd> Quick File</span>
-              <span><kbd>Ctrl+Shift+P</kbd> Commands</span>
-            </div>
-          </div>
+          <div class="editor-empty hidden" id="editor-empty"></div>
 
           <div class="editor-container hidden" id="editor-container">
             <div class="line-numbers" id="line-numbers" aria-hidden="true">1</div>
@@ -228,6 +207,7 @@
         <div class="status-slot" id="status-right-slot"></div>
         <button type="button" class="status-item clickable" id="status-cursor" title="Go to Line (Ctrl+G)" aria-label="Go to line">Ln 1, Col 1</button>
         <span class="status-item" id="status-indent">Spaces: 2</span>
+        <span class="status-item gold hidden" id="status-wrap" title="Word wrap is enabled" aria-label="Word wrap enabled">Wrap</span>
         <span class="status-item" id="status-lang">Plain Text</span>
         <span class="status-item">UTF-8</span>
       </div>

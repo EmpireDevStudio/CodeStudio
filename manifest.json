@@ -1,7 +1,7 @@
 {
   "name": "Aurelia Code",
   "short_name": "Aurelia",
-  "description": "A dark, minimalist code editor with AI benchmarking and plugin support.",
+  "description": "A dark, minimalist code editor with an AI Hub Bus and modular plugin support.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

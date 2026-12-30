@@ -1,6 +1,6 @@
-/* Aurelia Code — Service Worker (v59) */
+/* Aurelia Code — Service Worker (v84) */
 
-const CACHE_NAME = 'aurelia-editor-v59';
+const CACHE_NAME = 'aurelia-editor-v84';
 
 const APP_SHELL = [
   './',
@@ -10,6 +10,10 @@ const APP_SHELL = [
   './sw.js',
   './manifest.json',
   './plugins.json',
+  './plugins/ai-hub-bus.js',
+  './plugins/plugin-maker.js',
+  './plugins/welcome-cycle.js',
+  './plugins/upgrade-cycle-studio.js',
   './favicon.svg'
 ];
 
